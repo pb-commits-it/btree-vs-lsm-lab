@@ -108,6 +108,8 @@ env -u NODE_ENV npm --prefix "${ROOT}/web" run build
 
 echo "==> Reports name the artifacts this build produces (tools/check_artifacts.mjs)"
 node "${ROOT}/tools/check_artifacts.mjs"
+echo "==> The artifact check validates each recorded served file (tools/test_check_artifacts.mjs)"
+node "${ROOT}/tools/test_check_artifacts.mjs"
 
 echo "==> UI: headless Chrome DOM, CSP, layout, keyboard and axe-core gate"
 node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"

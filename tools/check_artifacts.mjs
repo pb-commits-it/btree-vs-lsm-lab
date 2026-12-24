@@ -2,29 +2,37 @@
 // Check that the committed benchmark and Lighthouse reports describe the bytes a build of the
 // recorded source produces.
 //
-// Usage: node tools/check_artifacts.mjs [--clean-build] [--strict]
+// Usage: node tools/check_artifacts.mjs [--clean-build] [--strict] [--lighthouse-summary <path>]
 //
 // For bench/bench_wasm.json (the WASM module) and bench/lighthouse-summary.json (every served
 // file of web/dist, and its manifest hash):
 //   * the report must record artifact hashes and a clean, reachable measured commit;
+//   * the Lighthouse report's served-file manifest hash and file count must follow from its
+//     individual file entries (checked even when the report is stale);
 //   * when the artifact's inputs (tools/artifacts.mjs WASM_INPUTS / WEB_INPUTS) are unchanged
 //     between the measured commit and HEAD and the recorded tool versions are the ones
-//     installed, the freshly built artifacts must hash to the recorded values (FAIL otherwise);
+//     installed, the freshly built artifacts must hash to the recorded values, and every
+//     recorded served file must exist in the build with the recorded size and hash, with no
+//     extra files (FAIL otherwise);
 //   * when inputs or tool versions differ the hashes cannot be re-derived here: the report is
 //     reported as STALE (a failure only with --strict).
 // Default: compares against dist/ and web/dist/ as built in this checkout (verify.sh runs it
 // right after building them). --clean-build instead exports the measured commit with
 // `git archive` into a temporary directory and builds it there from scratch (fresh cargo target
 // directory, `npm ci`), so nothing from this checkout's build can leak in.
+// --lighthouse-summary reads that report from another path (tools/test_check_artifacts.mjs
+// uses it for altered copies).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ROOT, WASM_INPUTS, WEB_INPUTS, treeArtifact, wasmArtifact, wasmToolVersions, webToolVersions } from "./artifacts.mjs";
+import { ROOT, WASM_INPUTS, WEB_INPUTS, servedFileProblems, treeArtifact, wasmArtifact, wasmToolVersions, webToolVersions } from "./artifacts.mjs";
 
 const args = process.argv.slice(2);
 const CLEAN = args.includes("--clean-build");
 const STRICT = args.includes("--strict");
+const at = args.indexOf("--lighthouse-summary");
+const LIGHTHOUSE = at >= 0 ? path.resolve(args[at + 1] ?? "") : path.join(ROOT, "bench", "lighthouse-summary.json");
 
 const git = (a) => execFileSync("git", ["-C", ROOT, ...a], { encoding: "utf8" }).trim();
 const gitOk = (a) => {
@@ -35,7 +43,7 @@ const gitOk = (a) => {
     return false;
   }
 };
-const read = (rel) => JSON.parse(fs.readFileSync(path.join(ROOT, rel), "utf8"));
+const read = (rel) => JSON.parse(fs.readFileSync(path.resolve(ROOT, rel), "utf8"));
 
 let failed = false;
 const fail = (m) => {
@@ -78,8 +86,9 @@ function cleanBuild(sha) {
   return dir;
 }
 
-function report(rel, inputs, recordedTools, currentTools, compare) {
+function report(rel, inputs, recordedTools, currentTools, compare, selfCheck = () => true) {
   const rep = read(rel);
+  if (!selfCheck(rep)) return;
   const sha = measuredCommit(rel, rep);
   if (!sha) return;
   const tools = recordedTools(rep);
@@ -110,24 +119,29 @@ report(
   },
 );
 
+const LH = path.relative(ROOT, LIGHTHOUSE).startsWith("..") ? LIGHTHOUSE : path.relative(ROOT, LIGHTHOUSE).split(path.sep).join("/");
 report(
-  "bench/lighthouse-summary.json",
+  LH,
   WEB_INPUTS,
   (r) => r.build?.tools,
   () => ({ ...wasmToolVersions(), ...webToolVersions() }),
   (r, base) => {
     const rec = r.served_files;
-    if (!rec?.manifest_sha256 || !r.wasm?.sha256) return fail("bench/lighthouse-summary.json: no served-file hashes recorded");
     const got = treeArtifact(path.join(base, "web", "dist"));
     const wasm = wasmArtifact(path.join(base, "dist", "btree_lsm_lab.wasm"));
-    if (wasm.sha256 !== r.wasm.sha256) fail(`bench/lighthouse-summary.json: recorded wasm ${r.wasm.sha256}, built ${wasm.sha256}`);
-    if (got.manifest_sha256 !== rec.manifest_sha256) {
-      const names = [...new Set([...Object.keys(rec.files), ...Object.keys(got.files)])].sort();
-      const diff = names.filter((n) => rec.files[n]?.sha256 !== got.files[n]?.sha256);
-      fail(`bench/lighthouse-summary.json: served-file manifest ${rec.manifest_sha256}, built ${got.manifest_sha256}; differing: ${diff.join(", ")}`);
-    } else if (wasm.sha256 === r.wasm.sha256) {
-      console.log(`OK: bench/lighthouse-summary.json ${got.file_count} served files (manifest ${got.manifest_sha256}) re-derived${CLEAN ? " from a clean build" : ""}`);
+    if (wasm.sha256 !== r.wasm.sha256) fail(`${LH}: recorded wasm ${r.wasm.sha256}, built ${wasm.sha256}`);
+    const problems = servedFileProblems(rec, got);
+    for (const p of problems) fail(`${LH}: served files: ${p}`);
+    if (problems.length === 0 && wasm.sha256 === r.wasm.sha256) {
+      console.log(`OK: ${LH} ${got.file_count} served files (sizes, hashes, manifest ${got.manifest_sha256}) re-derived${CLEAN ? " from a clean build" : ""}`);
     }
+  },
+  // The recorded entries must agree with the recorded count and manifest, stale or not.
+  (r) => {
+    if (!r.served_files?.manifest_sha256 || !r.wasm?.sha256) return fail(`${LH}: no served-file hashes recorded`), false;
+    const problems = servedFileProblems(r.served_files);
+    for (const p of problems) fail(`${LH}: served files: ${p}`);
+    return problems.length === 0;
   },
 );
 

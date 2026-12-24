@@ -76,6 +76,48 @@ export function treeArtifact(dir = WEB_DIST) {
   return { path: path.relative(ROOT, dir).split(path.sep).join("/"), file_count: rels.length, manifest_sha256: sha256(manifest), files };
 }
 
+const byPath = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The manifest hash (as in treeArtifact) of a `files` map `{ path: { sha256 } }`. */
+export function manifestOf(files) {
+  let manifest = "";
+  for (const r of Object.keys(files).sort(byPath)) manifest += `${files[r].sha256}  ${r}\n`;
+  return sha256(manifest);
+}
+
+/**
+ * What is wrong with a recorded `served_files` block (from treeArtifact): on its own (the
+ * file count and manifest hash must follow from the individual entries, each with a size and
+ * SHA-256), and, when `built` (treeArtifact of a fresh build) is given, against the build: the
+ * same files, each with the same size and hash, and the same manifest. Empty when it all holds.
+ */
+export function servedFileProblems(rec, built = null) {
+  const out = [];
+  if (!rec || typeof rec !== "object" || !rec.files || typeof rec.files !== "object") return ["no served-file entries recorded"];
+  const names = Object.keys(rec.files).sort(byPath);
+  if (rec.file_count !== names.length) out.push(`recorded file_count ${rec.file_count}, but ${names.length} file entries`);
+  const malformed = names.filter((n) => {
+    const e = rec.files[n];
+    return !e || !/^[0-9a-f]{64}$/.test(String(e.sha256)) || !Number.isInteger(e.bytes) || e.bytes < 0;
+  });
+  for (const n of malformed) out.push(`${n}: entry lacks a size or SHA-256`);
+  if (malformed.length === 0 && manifestOf(rec.files) !== rec.manifest_sha256) out.push(`recorded manifest ${rec.manifest_sha256} does not follow from the recorded entries (${manifestOf(rec.files)})`);
+  if (!built) return out;
+  if (built.file_count !== rec.file_count) out.push(`recorded ${rec.file_count} files, built ${built.file_count}`);
+  for (const n of [...new Set([...names, ...Object.keys(built.files)])].sort(byPath)) {
+    const r = rec.files[n];
+    const b = built.files[n];
+    if (!b) out.push(`${n}: recorded but not built`);
+    else if (!r) out.push(`${n}: built but not recorded`);
+    else {
+      if (r.sha256 !== b.sha256) out.push(`${n}: recorded sha256 ${r.sha256}, built ${b.sha256}`);
+      if (r.bytes !== b.bytes) out.push(`${n}: recorded ${r.bytes} B, built ${b.bytes} B`);
+    }
+  }
+  if (built.manifest_sha256 !== rec.manifest_sha256) out.push(`recorded manifest ${rec.manifest_sha256}, built ${built.manifest_sha256}`);
+  return out;
+}
+
 const tryRun = (cmd, args) => {
   try {
     return execFileSync(cmd, args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
