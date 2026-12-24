@@ -171,6 +171,10 @@ pub struct ParetoPoint {
     pub bits_per_key: u8,
     pub waf: f64,
     pub raf: Option<f64>,
+    /// Pages read per foreground GET (`None` when the trace has no GETs).
+    pub point_raf: Option<f64>,
+    /// Pages read per foreground SCAN (`None` when the trace has no SCANs).
+    pub scan_raf: Option<f64>,
     pub saf: f64,
     pub pages_written: u64,
     pub foreground_pages_read: u64,
@@ -330,6 +334,8 @@ fn make_point(
         bits_per_key: cfg.bits_per_key,
         waf: res.waf,
         raf: res.raf,
+        point_raf: res.point_raf,
+        scan_raf: res.scan_raf,
         saf: res.saf,
         pages_written: res.stats.physical_pages_written
             + if cfg.wal_enabled {

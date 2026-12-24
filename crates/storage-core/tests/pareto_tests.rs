@@ -189,6 +189,8 @@ fn synth(index: u8, waf: f64, raf: Option<f64>, saf: f64) -> ParetoPoint {
         bits_per_key: 10,
         waf,
         raf,
+        point_raf: raf,
+        scan_raf: None,
         saf,
         pages_written: 0,
         foreground_pages_read: 0,
