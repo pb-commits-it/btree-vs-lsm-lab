@@ -10,6 +10,9 @@
 // URL, error, scrubber and phone-drawer behaviour. Over http the engines must run in the worker
 // (lab_worker.js, which carries the module; app.js must not); opened from disk (file://) the
 // page must fall back to lab_page.js on the page thread with the same run and no console errors.
+// Over http with a worker that fails after readiness, or one that never reports readiness (both
+// served in place of lab_worker.js through CDP request interception), the page must move to the
+// page thread, finish the request in flight, say so in the status line and give the same digests.
 //
 // Usage: node tools/test_wasm_dom.mjs [web/dist] [screenshot-dir]
 //        (or set BVL_SHOT_DIR); screenshots are only written when a directory is given.
@@ -392,6 +395,69 @@ try {
   const fileRun = await evaluate(`({ compute: document.body.getAttribute("data-compute"), digest: document.body.getAttribute("data-digest"), pageScript: [...document.scripts].some((s) => /lab_page\\.js$/.test(s.src)), markers: document.querySelectorAll("#hero-chart .pt").length })`);
   check(fileRun.compute === "page" && fileRun.pageScript, `file:// page falls back to lab_page.js on the page thread (${JSON.stringify(fileRun)})`);
   check(fileRun.digest === httpRun.digest && fileRun.markers > 0, `file:// run matches the worker run (digest ${fileRun.digest}, ${fileRun.markers} markers)`);
+
+  // Worker failures. The page has no test hook: the harness intercepts the request for
+  // lab_worker.js over CDP and serves a changed worker. (a) A worker that throws an uncaught
+  // error while answering its second run, after it reported readiness; (b) a worker that never
+  // reports readiness. Either way the page must stop using the worker, move the engines to the
+  // page thread (lab_page.js), finish the request that was in flight there, say so in the
+  // status line, and produce the same results; no console errors (checked below).
+  const workerJs = fs.readFileSync(path.join(DIST, "lab_worker.js"), "utf8");
+  let workerBody = null;
+  page.on("Fetch.requestPaused", (p) => {
+    const served = workerBody !== null && new URL(p.request.url).pathname === "/lab_worker.js";
+    const reply = served
+      ? page.send("Fetch.fulfillRequest", {
+          requestId: p.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: "Content-Type", value: "text/javascript; charset=utf-8" }, { name: "Cache-Control", value: "no-store" }],
+          body: Buffer.from(workerBody).toString("base64"),
+        })
+      : page.send("Fetch.continueRequest", { requestId: p.requestId });
+    reply.catch(() => {});
+  });
+  await page.send("Fetch.enable", { patterns: [{ urlPattern: "*/lab_worker.js*" }] });
+  const pickPreset = (slug) => evaluate(`(() => { const s = document.getElementById("preset"); s.value = "${slug}"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  const STATE = `({ compute: document.body.getAttribute("data-compute"), digest: document.body.getAttribute("data-digest"), state: document.body.getAttribute("data-state"), preset: document.body.getAttribute("data-preset"), notice: document.getElementById("notice").hidden ? null : document.getElementById("notice").textContent, pageScript: [...document.scripts].some((s) => /lab_page\\.js$/.test(s.src)) })`;
+  const FAILOVER_MS = 60000;
+
+  // Reference digest of the second workload from the unchanged worker.
+  await open(1440, 900, "light");
+  await pickPreset("zipfian-point-reads");
+  await waitFor(`document.body.getAttribute("data-preset") === "zipfian-point-reads" && ${READY}`, "reference zipfian run in the worker");
+  const zipRef = await evaluate(STATE);
+
+  // (a) Failure after readiness, while a run is in flight.
+  workerBody = `${workerJs}\n;(() => { const answer = self.onmessage; let runs = 0; self.onmessage = (ev) => { if (ev.data && ev.data.op === "run" && ++runs === 2) { setTimeout(() => { throw new Error("worker failure injected by the test"); }, 0); return; } answer(ev); }; })();\n`;
+  await open(1440, 900, "light");
+  const a0 = await evaluate(STATE);
+  check(a0.compute === "worker" && a0.digest === httpRun.digest && !a0.pageScript, `(a) first run in the changed worker (${JSON.stringify(a0)})`);
+  await pickPreset("zipfian-point-reads");
+  const a1ok = await waitFor(`document.body.getAttribute("data-preset") === "zipfian-point-reads" && ${READY}`, "(a) run in flight when the worker fails completes", FAILOVER_MS);
+  const a1 = await evaluate(STATE);
+  check(a1ok && a1.compute === "page" && a1.pageScript && a1.digest === zipRef.digest, `(a) after the worker fails the run finishes on the page thread with the same digest (${JSON.stringify(a1)}, worker ${zipRef.digest})`);
+  check(typeof a1.notice === "string" && /page thread/.test(a1.notice), `(a) the status line says the engines moved to the page thread (${a1.notice})`);
+  await pickPreset("range-scan-analytics");
+  const a2ok = await waitFor(`document.body.getAttribute("data-preset") === "range-scan-analytics" && ${READY}`, "(a) next run after the failure completes", FAILOVER_MS);
+  const a2 = await evaluate(STATE);
+  check(a2ok && a2.compute === "page" && a2.digest === httpRun.digest, `(a) the next run completes on the page thread with the same digest (${JSON.stringify(a2)})`);
+
+  // (b) A worker that never reports readiness: the page gives up on it after a bounded wait.
+  workerBody = "// never reports readiness\n";
+  await page.send("Page.navigate", { url: `${server.baseUrl}/?theme=light&still=1` });
+  const t0 = Date.now();
+  const b0ok = await waitFor(`document.readyState === "complete" && ${READY}`, "(b) page runs although the worker never starts", FAILOVER_MS);
+  const bMs = Date.now() - t0;
+  const b0 = await evaluate(STATE);
+  check(b0ok && b0.compute === "page" && b0.pageScript && b0.digest === httpRun.digest, `(b) without a ready worker the run completes on the page thread with the same digest (${JSON.stringify(b0)})`);
+  check(typeof b0.notice === "string" && /page thread/.test(b0.notice), `(b) the status line says the engines run on the page thread (${b0.notice})`);
+  check(bMs >= 9000, `(b) the page waited for the worker before giving up (${bMs} ms)`);
+  await pickPreset("zipfian-point-reads");
+  const b1ok = await waitFor(`document.body.getAttribute("data-preset") === "zipfian-point-reads" && ${READY}`, "(b) next run completes", FAILOVER_MS);
+  const b1 = await evaluate(STATE);
+  check(b1ok && b1.compute === "page" && b1.digest === zipRef.digest, `(b) the next run completes on the page thread with the same digest (${JSON.stringify(b1)})`);
+  workerBody = null;
+  await page.send("Fetch.disable");
 } catch (e) {
   check(false, `harness error: ${e && e.stack}`);
 } finally {

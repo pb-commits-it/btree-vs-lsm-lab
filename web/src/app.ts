@@ -644,7 +644,7 @@ function onSelect(g: PointGroup | null): void {
 
 async function main(): Promise<void> {
   // Start the worker first: it decodes and compiles the module while the page wires itself up.
-  const opening = openLab();
+  const opening = openLab({ onFallback: (why) => showNotice(why === "stopped" ? "The background worker stopped, so the engines now run on the page thread." : "The background worker did not start, so the engines run on the page thread.") });
   wireTheme();
   chart = new ParetoChart($("hero-chart") as unknown as SVGSVGElement, $("chart-wrap"), $("pt-tip"), onSelect);
   placeControls();

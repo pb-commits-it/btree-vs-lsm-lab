@@ -97,6 +97,9 @@ export CHROME_BIN="${CHROME_PATH}"
 echo "==> UI: npm ci (web/, pinned devDependencies, no install scripts)"
 env -u NODE_ENV npm --prefix "${ROOT}/web" ci --include=dev --ignore-scripts --no-audit --no-fund
 
+echo "==> UI: engine client worker lifecycle (tools/test_lab_client.mjs)"
+node "${ROOT}/tools/test_lab_client.mjs"
+
 echo "==> UI: TypeScript strict type check"
 env -u NODE_ENV npm --prefix "${ROOT}/web" run typecheck
 

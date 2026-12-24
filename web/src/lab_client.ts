@@ -1,37 +1,102 @@
 // Opens the engine API for the page: the background worker when it starts, otherwise the
 // page-thread fallback bundle (see lab_api.ts). The page bundle itself carries no module bytes.
+//
+// Worker lifecycle. The worker must report readiness within STARTUP_MS; if it reports a failed
+// start, raises an error or stays silent, the page uses lab_page.js instead. After readiness,
+// an `error` or `messageerror` event, or a request left unanswered for REQUEST_MS (a safety net:
+// a run takes well under a second), marks the worker unusable for good: it is terminated, every
+// request still waiting on it is settled with a WORKER_FAILED error, and nothing is posted to it
+// again. Those requests, and all later ones, then run on the page thread. Every call is a pure
+// function of its arguments, so repeating one on the other implementation is safe.
 import { LabCallError } from "./lab_error.js";
 import { PAGE_LAB_GLOBAL, type ComputeResult, type Lab, type LabReply, type LabRequest, type PageLabEntry } from "./lab_api.js";
 import type { FilterProbeResult, KeyProbeResult, LabConfig, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
 
 type Body<R> = R extends unknown ? Omit<R, "id"> : never;
 
+/** Longest wait for the worker to report that its module is ready. */
+export const STARTUP_MS = 10000;
+/** Longest wait for any one reply from a ready worker before it is given up as hung. */
+export const REQUEST_MS = 30000;
+/** Error code for requests the worker can no longer answer; the client repeats them on the page. */
+export const WORKER_FAILED = "WORKER_FAILED";
+
+/** Why the engines moved to the page thread: the worker did not start, or it stopped later. */
+export type FallbackReason = "not-started" | "stopped";
+
+export interface OpenLabOptions {
+  /** Called once if the engines move to the page thread because the worker failed. */
+  onFallback?: (reason: FallbackReason, detail: string) => void;
+  startupMs?: number;
+  requestMs?: number;
+}
+
+interface Waiting {
+  settle: (r: LabReply) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 class WorkerLab implements Lab {
   readonly where = "worker" as const;
   private seq = 0;
-  private readonly pending = new Map<number, (r: LabReply) => void>();
+  private dead = false;
+  private readonly pending = new Map<number, Waiting>();
 
-  constructor(private readonly w: Worker) {
+  constructor(
+    private readonly w: Worker,
+    private readonly requestMs: number,
+    private readonly onDead: (detail: string) => void,
+  ) {
     w.onmessage = (ev: MessageEvent) => {
       const r = ev.data as LabReply;
       const p = this.pending.get(r.id);
       if (p) {
         this.pending.delete(r.id);
-        p(r);
+        clearTimeout(p.timer);
+        p.settle(r);
       }
     };
     w.onerror = (ev) => {
       ev.preventDefault();
-      for (const p of this.pending.values()) p({ id: -1, ok: false, error: { code: "WORKER_ERROR", message: ev.message || "the background worker failed" } });
-      this.pending.clear();
+      this.fail(ev.message || "the background worker raised an error");
     };
+    w.onmessageerror = () => this.fail("a reply from the background worker could not be read");
+  }
+
+  get usable(): boolean {
+    return !this.dead;
+  }
+
+  /** Give the worker up for good and settle everything still waiting on it. */
+  private fail(detail: string): void {
+    if (this.dead) return;
+    this.dead = true;
+    this.w.onmessage = null;
+    this.w.onerror = null;
+    this.w.onmessageerror = null;
+    this.w.terminate();
+    const waiting = [...this.pending.entries()];
+    this.pending.clear();
+    for (const [id, p] of waiting) {
+      clearTimeout(p.timer);
+      p.settle({ id, ok: false, error: { code: WORKER_FAILED, message: detail } });
+    }
+    this.onDead(detail);
   }
 
   private async call<T>(req: Body<LabRequest>): Promise<{ value: T; runMs: number; sweepMs: number }> {
+    if (this.dead) throw new LabCallError({ code: WORKER_FAILED, message: "the background worker is no longer in use" });
     const id = ++this.seq;
     const r = await new Promise<LabReply>((resolve) => {
-      this.pending.set(id, resolve);
-      this.w.postMessage({ ...req, id });
+      const timer = setTimeout(() => this.fail(`the background worker did not answer within ${this.requestMs / 1000} s`), this.requestMs);
+      this.pending.set(id, { settle: resolve, timer });
+      try {
+        this.w.postMessage({ ...req, id });
+      } catch (e) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        resolve({ id, ok: false, error: { code: "POST_FAILED", message: e instanceof Error ? e.message : String(e) } });
+      }
     });
     if (!r.ok) throw new LabCallError(r.error);
     return { value: r.value as T, runMs: r.runMs ?? 0, sweepMs: r.sweepMs ?? 0 };
@@ -58,8 +123,10 @@ class WorkerLab implements Lab {
   }
 }
 
-/** Start the worker and wait until its module is ready; null if it cannot run here. */
-function startWorker(): Promise<WorkerLab | null> {
+type Started = { worker: Worker } | { failed: string } | null;
+
+/** Start the worker and wait until its module is ready; null if no worker can be created here. */
+function startWorker(startupMs: number): Promise<Started> {
   let w: Worker;
   try {
     w = new Worker("./lab_worker.js");
@@ -67,20 +134,31 @@ function startWorker(): Promise<WorkerLab | null> {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
-    const give = (ok: boolean) => {
+    let done = false;
+    const give = (failed: string | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
       w.onmessage = null;
       w.onerror = null;
-      if (!ok) w.terminate();
-      resolve(ok ? new WorkerLab(w) : null);
+      w.onmessageerror = null;
+      if (failed !== null) {
+        w.terminate();
+        resolve({ failed });
+      } else {
+        resolve({ worker: w });
+      }
     };
+    const timer = setTimeout(() => give(`the background worker did not start within ${startupMs / 1000} s`), startupMs);
     w.onmessage = (ev: MessageEvent) => {
       const r = ev.data as LabReply;
-      if (r.id === 0) give(r.ok);
+      if (r.id === 0) give(r.ok ? null : `the background worker could not load the engines (${r.error.message})`);
     };
     w.onerror = (ev) => {
       ev.preventDefault();
-      give(false);
+      give(ev.message || "the background worker failed to start");
     };
+    w.onmessageerror = () => give("a message from the background worker could not be read");
   });
 }
 
@@ -100,6 +178,73 @@ function openPageLab(): Promise<Lab> {
   }).then((entry) => entry.open());
 }
 
-export async function openLab(): Promise<Lab> {
-  return (await startWorker()) ?? (await openPageLab());
+const workerFailed = (e: unknown) => e instanceof LabCallError && e.code === WORKER_FAILED;
+
+/** The worker while it is usable, then the page thread; repeats any call the worker dropped. */
+class FailoverLab implements Lab {
+  private worker: WorkerLab | null = null;
+  private page: Promise<Lab> | null = null;
+
+  get where(): "worker" | "page" {
+    return this.worker?.usable ? "worker" : "page";
+  }
+
+  attach(worker: WorkerLab): void {
+    this.worker = worker;
+  }
+
+  pageLab(): Promise<Lab> {
+    if (!this.page) this.page = openPageLab();
+    return this.page;
+  }
+
+  private async use<T>(f: (lab: Lab) => Promise<T>): Promise<T> {
+    const w = this.worker;
+    if (w?.usable) {
+      try {
+        return await f(w);
+      } catch (e) {
+        if (!workerFailed(e)) throw e;
+      }
+    }
+    return f(await this.pageLab());
+  }
+
+  listPresets(): Promise<PresetMeta[]> {
+    return this.use((l) => l.listPresets());
+  }
+  decodeUrl(query: string): Promise<LabConfig> {
+    return this.use((l) => l.decodeUrl(query));
+  }
+  encodeUrl(config: LabConfig): Promise<string> {
+    return this.use((l) => l.encodeUrl(config));
+  }
+  probeFilter(n: number, q: number, bpk: number, seed: number): Promise<FilterProbeResult> {
+    return this.use((l) => l.probeFilter(n, q, bpk, seed));
+  }
+  probeKey(n: number, q: number, bpk: number, seed: number, key: string): Promise<KeyProbeResult> {
+    return this.use((l) => l.probeKey(n, q, bpk, seed, key));
+  }
+  runBoth(config: LabConfig): Promise<ComputeResult> {
+    return this.use((l) => l.runBoth(config));
+  }
+}
+
+export async function openLab(opts: OpenLabOptions = {}): Promise<Lab> {
+  const lab = new FailoverLab();
+  const started = await startWorker(opts.startupMs ?? STARTUP_MS);
+  if (started && "worker" in started) {
+    lab.attach(
+      new WorkerLab(started.worker, opts.requestMs ?? REQUEST_MS, (detail) => {
+        // Load the page-thread engines now; the dropped requests are repeated there. A load
+        // failure is reported by the repeated request itself.
+        lab.pageLab().catch(() => {});
+        opts.onFallback?.("stopped", detail);
+      }),
+    );
+    return lab;
+  }
+  await lab.pageLab();
+  if (started) opts.onFallback?.("not-started", started.failed);
+  return lab;
 }
