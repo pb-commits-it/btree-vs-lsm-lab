@@ -88,7 +88,7 @@ The SHA-256 of each preset's full result is the same from the native x86_64 buil
 | tombstone-delete-churn | f7a3864b5914b78c |
 | sequential-bulk-ingest | 886ef731c17d55ae |
 
-Over three back-to-back stress passes the module's memory stayed at 18.38 MiB (cap 32 MiB) with 0 live buffers after each pass. The headless harness ran 1,294 checks, including 26 malformed-config cases on two entry points and the caps on unfreed buffers: at most 64 host input buffers (2 MiB) and 16 responses (4 MiB) may be outstanding; beyond that `alloc` and every entry point return 0 instead of allocating.
+Over three back-to-back stress passes the module's memory stayed at 18.38 MiB (cap 32 MiB) with 0 live buffers after each pass. The headless harness ran 1,574 checks, including 26 malformed-config cases on two entry points and the limits on unfreed buffers, which are separate. Host input buffers: `alloc` returns 0 for a request over 1 MiB, or once 64 buffers or 2 MiB of them are outstanding. Responses: while 16 responses are held, every entry point returns 0 before doing any work. The 4 MiB limit on held response bytes can only be checked once a response has been built, so a call that would go over it does its work, drops the response and returns 0, retaining nothing; a smaller response still fits.
 
 ### C5: size and CPU time
 
@@ -112,7 +112,7 @@ Page bundle: `app.js` 461,767 B (197,446 B gzip, module included), `lab_worker.j
 
 - 0 axe-core violations and 0 px horizontal overflow in every one of those views.
 - Every visible control at least 44 × 44 px in every one of those views.
-- Every chart marker's pointer target at least 44 px across (11 markers per state), and a mouse click at each marker's centre selects that marker.
+- Every chart marker has an invisible hit circle at least 44 px across (11 markers per state). Where hit circles overlap (6 of the 11 markers in every state), a click goes to the nearest marker centre, so the area a marker can be selected from alone is at least 390 px² (25.6% of its hit circle), and the largest circle centred on a marker that it owns alone is 2.6 px across for the closest pair (centres 2.6 px apart at 390×844). Clicks at each marker's centre and at the farthest pixel it owns in each of 8 directions, 1,188 clicks in all, each selected that marker. The arrow keys also step focus from marker to marker.
 - 0 console errors and 0 requests other than the page's own files.
 - At most 836 DOM elements as loaded and at most 1,011 with a tab or dialog open.
 - All 3 font families loaded.
