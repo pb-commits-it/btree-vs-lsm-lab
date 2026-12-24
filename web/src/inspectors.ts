@@ -9,6 +9,7 @@ import { PageMap, itemName, type MapItem } from "./heatmap_svg.js";
 import { drawFilterChart, pct } from "./filter_svg.js";
 import {
   ENGINES,
+  ENGINE_KEYS,
   ENGINE_OF_KIND,
   type EngineKey,
   type FilterProbeResult,
@@ -731,6 +732,7 @@ export class Inspectors {
       h(tr, "td", "lg-runs", `${e.inputs} → ${e.outputs}`);
       h(tr, "td", null, int(e.pages_read));
       h(tr, "td", null, int(e.pages_written));
+      h(tr, "td", null, int(e.pages_dirtied));
       h(tr, "td", e.tombstones_dropped > 0 ? "c-live" : null, int(e.tombstones_dropped));
       h(tr, "td", "lg-detail", e.detail);
     }
@@ -743,9 +745,13 @@ export class Inspectors {
     const all = b.run.events;
     const last = all[all.length - 1];
     const capped = all.length >= 240 && last && last.op_idx < b.run.ops_executed;
-    const sums = rows.reduce((a, e) => ({ r: a.r + e.pages_read, w: a.w + e.pages_written, t: a.t + e.tombstones_dropped }), { r: 0, w: 0, t: 0 });
+    const sums = rows.reduce((a, e) => ({ r: a.r + e.pages_read, w: a.w + e.pages_written, d: a.d + e.pages_dirtied, t: a.t + e.tombstones_dropped }), { r: 0, w: 0, d: 0, t: 0 });
+    const engs = this.ledgerEng === "all" ? ENGINE_KEYS : [this.ledgerEng];
+    const total = engs.map((k) => `${ENGINES[k].name} ${int(b.run[k].stats.physical_pages_written)}`).join(", ");
     $("lg-note").textContent =
-      `${int(rows.length)} entries for ${engName}: ${int(sums.r)} pages read, ${int(sums.w)} pages written, ${int(sums.t)} tombstones dropped.` +
+      `${int(rows.length)} entries for ${engName}: ${int(sums.r)} pages read and ${int(sums.w)} pages written while the events ran, ${int(sums.d)} pages dirtied, ${int(sums.t)} tombstones dropped. ` +
+      `Flushes and compactions write their SSTables at once; a B+Tree split or merge only dirties pages in the buffer pool, which are written back later (on eviction, at a checkpoint or at the end) and counted in WAF then. ` +
+      `Data pages written over the whole trace (the WAF data-only numerator): ${total}.` +
       (capped && last ? ` The ledger keeps the first ${all.length} events of the trace (to op ${int(last.op_idx)} of ${int(b.run.ops_executed)}); the scorecard totals cover the whole trace.` : "");
     $("lg-lede").textContent = `Every split, flush and compaction in the order it happened, with its page cost · ${b.preset.name}, seed ${b.config.seed}.`;
     document.body.setAttribute("data-ledger-rows", String(rows.length));

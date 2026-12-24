@@ -11,7 +11,8 @@
 //     (clipboard and fallback field), and a rejected value shows a structured error
 //   * a delete-to-empty trace shows SAF as — and plots no SAF projection
 //   * seeds: 2^53 - 1 runs and re-encodes exactly; URL and mixer seeds above it are rejected
-//   * ledger: engine filter, paging, Export JSON produces valid JSON with the same digest
+//   * ledger: written vs dirtied pages and the WAF numerators, engine filter, paging, Export JSON
+//     produces valid JSON with the same digest
 //   * method drawer: dialog focus handling, WAL switch re-runs and flips the chart footnote
 //   * at 1440x900 and 390x844 in both themes, with each tab open and with the drawer open:
 //     axe-core 0 violations, 0px horizontal overflow, controls >= 44px, < 1,500 DOM elements
@@ -498,7 +499,14 @@ try {
   await openTab("ledger");
   const lg0 = await evaluate(`({ rows: document.querySelectorAll("#lg-body tr").length, pos: document.getElementById("lg-pos").textContent, n: document.body.getAttribute("data-ledger-rows"), prev: document.getElementById("lg-prev").disabled, head: [...document.querySelectorAll("#lg-table thead th")].map((t) => t.textContent) })`);
   check(lg0.rows === 20 && lg0.pos === `1–20 of ${run0.events.length}` && lg0.prev, `ledger shows 20 of ${run0.events.length} events (${lg0.pos})`);
-  check(["Op", "Engine", "Event", "Levels", "Pages read", "Pages written", "Tombst. dropped"].every((k) => lg0.head.includes(k)), `ledger columns (${lg0.head.join("|")})`);
+  check(["Op", "Engine", "Event", "Levels", "Pages read", "Pages written", "Pages dirtied", "Tombst. dropped"].every((k) => lg0.head.includes(k)), `ledger columns (${lg0.head.join("|")})`);
+  const lgNote = await evaluate(`document.getElementById("lg-note").textContent`);
+  const nf = (n) => n.toLocaleString("en-US");
+  const wantTotals = `B+Tree ${nf(run0.btree.stats.physical_pages_written)}, Leveled ${nf(run0.leveled.stats.physical_pages_written)}, Tiered ${nf(run0.tiered.stats.physical_pages_written)}`;
+  const sumW = run0.events.reduce((a, e) => a + e.pages_written, 0);
+  const sumD = run0.events.reduce((a, e) => a + e.pages_dirtied, 0);
+  check(lgNote.includes(`${nf(sumW)} pages written while the events ran, ${nf(sumD)} pages dirtied`) && lgNote.includes(`(the WAF data-only numerator): ${wantTotals}.`), `ledger note separates written from dirtied pages and gives the WAF numerators (${lgNote.slice(0, 220)})`);
+  check(run0.events.filter((e) => e.kind.endsWith("_split")).every((e) => e.pages_dirtied === 2 && e.pages_written <= 2) && run0.events.filter((e) => e.engine !== "slotted_btree").every((e) => e.pages_dirtied === 0), "split events dirty 2 pages; flushes and compactions dirty none");
   await evaluate(`document.getElementById("lg-next").click()`);
   const lg1 = await evaluate(`document.getElementById("lg-pos").textContent`);
   check(lg1 === `21–40 of ${run0.events.length}`, `Next pages the ledger (${lg1})`);

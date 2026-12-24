@@ -504,6 +504,12 @@ pub struct SstInfo {
 }
 
 /// Chronological compaction, flush, or page-split ledger entry.
+///
+/// `pages_read` / `pages_written` are the physical 4 KiB reads and writes issued while the event
+/// ran (flushes and compactions write their output SSTables immediately; a B+Tree split or merge
+/// writes only pages its buffer-pool evictions force out). `pages_dirtied` counts B+Tree pages the
+/// event modified in the buffer pool: they reach disk later, on eviction, checkpoint or the final
+/// flush, and are counted in WAF then.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageEvent {
     pub op_idx: u32,
@@ -515,6 +521,7 @@ pub struct StorageEvent {
     pub outputs: u32,
     pub pages_read: u32,
     pub pages_written: u32,
+    pub pages_dirtied: u32,
     pub keys_in: u32,
     pub keys_out: u32,
     pub tombstones_dropped: u32,

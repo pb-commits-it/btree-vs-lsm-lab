@@ -9,27 +9,27 @@ use storage_core::{
 const GOLDEN: [(&str, &str); 6] = [
     (
         "random-write-heavy",
-        "c3e904c1c29e3bb0f2f66fb32d5e34164c2008340412b753f0a2358ddaeb3bea",
+        "f4d32c9cedbb73a51ae3e340daef4f142bb24a9740bca755c359487578919730",
     ),
     (
         "zipfian-point-reads",
-        "821bff4c842a0f0c03fbad28638932aee9e2a07e0f97685df92daf8fa3fba71e",
+        "278865d82166fc2d53bb3f2172e5b34dbfe13edb782a70e6424d9f467eba2906",
     ),
     (
         "negative-lookup-storm",
-        "d33dfe5ecaaff7cdd8ee7d8196e75e3b160dc3aac5e179b9bcef131cef49a21b",
+        "c043ca88f8c2d3e0552ea423c1ab8ceec811a1edb1a1a5813d873a4dc77acaf7",
     ),
     (
         "range-scan-analytics",
-        "fdbf6e8313e1170b8d2b7a4e12b03dc011fd8d908b506c81d1a0c76f249bce16",
+        "a91bd033135d0d3d2c5e5f7fc533fc5036dfc0e8510e8fdec68fe733611c12fb",
     ),
     (
         "tombstone-delete-churn",
-        "4051e807253ef0f26260de9e6f8456634e69aaadfc664413c5dcdc8f50b37a06",
+        "f7a3864b5914b78c522a687ad1328bded0a260015e5415656f6257d12cf0ca74",
     ),
     (
         "sequential-bulk-ingest",
-        "31a507a9a53278e1c53cf130ef8673dff4aa4940a7d24c3f4689ec7112e8d144",
+        "886ef731c17d55ae64ba10aa7bb91bad868a3a2f306dbe5bb6a8e5809e6517d7",
     ),
 ];
 

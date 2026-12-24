@@ -129,6 +129,8 @@ export interface StorageEvent {
   outputs: number;
   pages_read: number;
   pages_written: number;
+  /** B+Tree pages a split or merge modified in the buffer pool; written back later. */
+  pages_dirtied: number;
   keys_in: number;
   keys_out: number;
   tombstones_dropped: number;

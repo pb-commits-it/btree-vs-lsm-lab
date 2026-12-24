@@ -449,8 +449,10 @@ impl SlottedBTreeEngine {
         };
 
         self.stats.splits += 1;
+        let written_before = self.stats.physical_pages_written;
         self.touch_dirty(leaf_id);
         self.touch_dirty(right_id);
+        let written_now = (self.stats.physical_pages_written - written_before) as u32;
 
         if self.record_events && self.events.len() < 512 {
             self.events.push(StorageEvent {
@@ -462,7 +464,8 @@ impl SlottedBTreeEngine {
                 inputs: 1,
                 outputs: 2,
                 pages_read: 0,
-                pages_written: 2,
+                pages_written: written_now,
+                pages_dirtied: 2,
                 keys_in,
                 keys_out: keys_in,
                 tombstones_dropped: 0,
@@ -577,8 +580,10 @@ impl SlottedBTreeEngine {
             };
 
             self.stats.splits += 1;
+            let written_before = self.stats.physical_pages_written;
             self.touch_dirty(parent_id);
             self.touch_dirty(new_right_id);
+            let written_now = (self.stats.physical_pages_written - written_before) as u32;
 
             if self.record_events && self.events.len() < 512 {
                 self.events.push(StorageEvent {
@@ -590,7 +595,8 @@ impl SlottedBTreeEngine {
                     inputs: 1,
                     outputs: 2,
                     pages_read: 0,
-                    pages_written: 2,
+                    pages_written: written_now,
+                    pages_dirtied: 2,
                     keys_in: old_len,
                     keys_out: old_len.saturating_sub(1),
                     tombstones_dropped: 0,
@@ -687,7 +693,9 @@ impl SlottedBTreeEngine {
         let Some((sep_idx, right_id)) = right_pair else {
             return;
         };
+        let read_before = self.stats.write_path_pages_read;
         self.touch_read(right_id, ReadBucket::WritePath);
+        let read_now = (self.stats.write_path_pages_read - read_before) as u32;
         let combined = self.pages[&leaf_id].live_bytes() + self.pages[&right_id].payload_bytes();
         if combined > self.fill_limit {
             return;
@@ -724,8 +732,10 @@ impl SlottedBTreeEngine {
             }
         };
         self.pool.invalidate(right_id as u64);
+        let written_before = self.stats.physical_pages_written;
         self.touch_dirty(leaf_id);
         self.touch_dirty(parent_id);
+        let written_now = (self.stats.physical_pages_written - written_before) as u32;
         self.stats.merges += 1;
 
         if let Some(new_root) = collapse_root {
@@ -743,8 +753,9 @@ impl SlottedBTreeEngine {
                 dst_level: 0,
                 inputs: 2,
                 outputs: 1,
-                pages_read: 1,
-                pages_written: 2,
+                pages_read: read_now,
+                pages_written: written_now,
+                pages_dirtied: 2,
                 keys_in: moved_keys,
                 keys_out: moved_keys,
                 tombstones_dropped: 0,
