@@ -18,7 +18,7 @@
 // tree hash; no hostname, username or path. GPU: not measured.
 // tools/check_artifacts.mjs re-derives the module hash from a fresh build and compares.
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -262,6 +262,7 @@ result.targets_met = {
   pareto_p95: result.metrics.pareto_sweep_13_plus_3.p95_ms < 90,
 };
 
+mkdirSync(dirname(resolve(outPath)), { recursive: true });
 writeFileSync(resolve(outPath), `${JSON.stringify(result, null, 2)}\n`);
 const m = result.metrics;
 console.log(`host: ${result.host.cpu_model} x${result.host.cpu_count}; load ${loadStart.map((v) => v.toFixed(2)).join(" ")} -> ${loadEnd.map((v) => v.toFixed(2)).join(" ")}`);
