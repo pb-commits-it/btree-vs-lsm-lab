@@ -2,8 +2,22 @@
 
 //! Page-accurate B+Tree vs Leveled/Tiered LSM storage amplification micro-kernels.
 
-/// Physical page and SSTable data-block size in bytes.
-pub const PAGE_SIZE: usize = 4096;
+pub mod btree;
+pub mod buffer_pool;
+pub mod filter;
+pub mod lsm;
+pub mod model;
+pub mod rng;
+pub mod sim;
+pub mod sstable;
+pub mod workload;
+
+pub use model::{
+    EngineKind, FilterKind, IoStats, KeyDistribution, LabConfig, LabError, LabRunResult,
+    PresetMeta, UnderflowPolicy, PAGE_SIZE,
+};
+pub use sim::{run_single_engine_fast, run_three_engines, run_three_engines_on_ops};
+pub use workload::{generate_workload, list_presets, preset_by_slug};
 
 /// Crate API version string.
 pub fn crate_version() -> &'static str {
