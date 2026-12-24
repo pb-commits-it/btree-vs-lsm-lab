@@ -40,6 +40,7 @@ function h<K extends keyof HTMLElementTagNameMap>(parent: Element | null, tag: K
   return e;
 }
 
+const yieldTask = () => new Promise<void>((r) => setTimeout(r, 0));
 const nextPaint = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 interface State {
@@ -381,7 +382,6 @@ async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean
     st.raf = defaultRaf();
   }
   $("chart-msg").hidden = true;
-  setState("ready");
   (($("scrub") as HTMLInputElement).disabled = false);
   rs.textContent = "";
   rs.appendChild(document.createTextNode("run "));
@@ -392,10 +392,21 @@ async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean
   meta.textContent = "";
   h(meta, "b", null, `n ${int(bundle.run.ops_executed)}`);
   meta.appendChild(document.createTextNode(` · seed ${cfg.seed} · ${int(bundle.pareto.live_keys)} live keys`));
-  renderAll();
+  // Render in short tasks so no single one blocks input: the frontier and scorecard first, then
+  // the trace, then the inspectors below the fold. A newer run started in between wins.
+  renderControls();
+  renderChart();
+  renderScore(bundle);
+  renderMobileScore(bundle);
   syncPresetSelect(cfg, preset);
+  await yieldTask();
+  if (mySeq !== runSeq) return false;
+  renderFrame();
+  await yieldTask();
+  if (mySeq !== runSeq) return false;
   insp?.update(bundle);
   writeUrl();
+  setState("ready");
   document.body.setAttribute("data-digest", bundle.run.digest_sha256);
   document.body.setAttribute("data-wal", cfg.wal_enabled ? "1" : "0");
   document.body.setAttribute("data-preset", cfg.preset_slug);

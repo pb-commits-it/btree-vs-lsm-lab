@@ -321,6 +321,13 @@ body[data-state="busy"] .chart-wrap svg { opacity: 0.6; }
 
 /* ---- Inspectors ---- */
 .insp { grid-template-columns: 160px minmax(0, 1fr); border-bottom: 1.5px solid var(--ink); }
+/* Below the first viewport: skip its layout and paint until it comes near the screen. The
+   placeholder heights are close to the rendered ones; "auto" keeps the last rendered size. */
+.insp, .foot { content-visibility: auto; }
+.insp { contain-intrinsic-size: auto 760px; }
+.foot { contain-intrinsic-size: auto 80px; }
+@media (max-width: 1180px) { .insp { contain-intrinsic-size: auto 800px; } .foot { contain-intrinsic-size: auto 100px; } }
+@media (max-width: 760px) { .insp { contain-intrinsic-size: auto 1100px; } .foot { contain-intrinsic-size: auto 127px; } }
 .insp-body { min-width: 0; }
 .insp-sub { margin: 0 0 14px; font-size: 14px; color: var(--ink-2); max-width: 78ch; }
 .tabs { display: flex; gap: 0; border-bottom: 1.5px solid var(--ink); overflow-x: auto; scrollbar-width: none; }
