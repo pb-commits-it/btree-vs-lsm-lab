@@ -141,7 +141,9 @@ impl Sstable {
         // Partitioned index: fence entries (`8 + key` bytes) are packed into 4 KiB index pages
         // after a 16-byte header, starting a new page when an entry would straddle a boundary.
         // The table handle keeps the small top-level partition index (first key per index page)
-        // in memory, so a lookup reads exactly the one index page holding the fence it lands on.
+        // in memory, so a point lookup reads exactly the one index page holding the fence it
+        // lands on. A scan whose start key falls in the gap after the last block of one index
+        // page reads that page and the next one (see `find_first_block_ge`).
         let mut fence_pointers = Vec::with_capacity(data_blocks.len());
         let mut fence_index_page = Vec::with_capacity(data_blocks.len());
         let mut page = 0u32;
@@ -269,9 +271,18 @@ impl Sstable {
         }
     }
 
-    /// Binary-search fence pointers for the first block with `max_key >= start_key`.
-    /// Returns `(Option<block_idx>, binary_search_steps, index_page_read)`.
-    pub fn find_first_block_ge(&self, start_key: &[u8]) -> (Option<usize>, u64, u32) {
+    /// Locate the first block with `max_key >= start_key`, as a two-level index lookup would.
+    ///
+    /// Returns `(Option<block_idx>, binary_search_steps, partition_page, next_page)`.
+    /// Only the first key of each index page is resident, so the lookup first reads the
+    /// *partition page*: the last index page whose first fence has `min_key <= start_key`
+    /// (page 0 when `start_key` precedes every block). If that page holds a fence with
+    /// `max_key >= start_key`, that block is the answer and `next_page` is `None`. Otherwise
+    /// `start_key` lies in the gap after the last block of the partition page; the answer (if
+    /// any) is the first fence of the following index page, which must be read too, and is
+    /// returned as `Some(page)`. When no index page follows, the scan finds nothing and only
+    /// the partition page is read.
+    pub fn find_first_block_ge(&self, start_key: &[u8]) -> (Option<usize>, u64, u32, Option<u32>) {
         let mut lo = 0usize;
         let mut hi = self.fence_pointers.len();
         let mut steps = 0u64;
@@ -284,11 +295,22 @@ impl Sstable {
                 hi = mid;
             }
         }
-        let page = self.index_page_of(lo);
-        if lo < self.fence_pointers.len() {
-            (Some(lo), steps.max(1), page)
+        // Last fence with `min_key <= start_key` decides the partition page; fences are sorted
+        // and disjoint, so it is `lo` itself or the one before it.
+        let landing = if lo < self.fence_pointers.len()
+            && bytes::cmp(&self.fence_pointers[lo].min_key, start_key).is_le()
+        {
+            lo
         } else {
-            (None, steps.max(1), page)
+            lo.saturating_sub(1)
+        };
+        let partition_page = self.index_page_of(landing);
+        if lo < self.fence_pointers.len() {
+            let answer_page = self.index_page_of(lo);
+            let next_page = (answer_page != partition_page).then_some(answer_page);
+            (Some(lo), steps.max(1), partition_page, next_page)
+        } else {
+            (None, steps.max(1), partition_page, None)
         }
     }
 

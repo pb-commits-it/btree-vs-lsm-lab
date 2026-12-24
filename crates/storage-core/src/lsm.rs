@@ -1025,8 +1025,13 @@ impl LsmEngine {
                 if !concat && bytes::cmp(&sst.max_key, start_key).is_lt() {
                     continue;
                 }
-                let (blk_opt, steps, ipage) = sst.find_first_block_ge(start_key);
+                // Partition page first; a start key in the gap after that page's last block
+                // also reads the next index page, whose first fence is the answer.
+                let (blk_opt, steps, ipage, next_ipage) = sst.find_first_block_ge(start_key);
                 pool.read_page(sst.block_page_id(1, ipage), ReadBucket::Scan, stats);
+                if let Some(np) = next_ipage {
+                    pool.read_page(sst.block_page_id(1, np), ReadBucket::Scan, stats);
+                }
                 stats.fence_probes += steps;
                 let Some(blk_idx) = blk_opt else {
                     continue;
