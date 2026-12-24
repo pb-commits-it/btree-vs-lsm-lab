@@ -39,6 +39,8 @@ body { margin: 0; min-height: 100vh; overflow-x: clip; background-image: radial-
 .mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 code { font-family: var(--mono); font-size: 0.88em; background: var(--paper-lo); padding: 1px 4px; }
 a { color: var(--cy-ink); text-underline-offset: 3px; }
+/* theme.js sets data-fonts="wait" until the bundled fonts are loaded (at most 3 s). */
+html[data-fonts="wait"] body { visibility: hidden; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .ph { color: var(--ink-2); text-decoration: underline dashed var(--verm); text-decoration-thickness: 1.5px; text-underline-offset: 4px; font-family: var(--mono); font-size: 0.92em; }
 

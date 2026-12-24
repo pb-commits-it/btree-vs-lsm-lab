@@ -1,7 +1,7 @@
 // Runs before first paint: pick the theme so the page never flashes the wrong one.
 // Order: ?theme=light|dark, then the remembered choice, then the system setting.
 // Also records ?still=1 (or the reduced-motion preference) as data-still on <html>.
-// Over http(s) it also preloads the bundled fonts.
+// Over http(s) it also preloads the bundled fonts, and it holds the first paint until they load.
 (function () {
   "use strict";
   var root = document.documentElement;
@@ -42,6 +42,24 @@
       l.href = "./fonts/" + fonts[i] + ".woff2";
       document.head.appendChild(l);
     }
+  }
+  // Keep the page unpainted until its fonts are in, at most 3 s (the block period of
+  // font-display: block), so no text reflows and nothing shifts after the first paint.
+  // The stylesheet is already loaded here, so document.fonts knows every face.
+  if (document.fonts && typeof document.fonts.load === "function" && typeof Promise === "function") {
+    root.setAttribute("data-fonts", "wait");
+    var show = function () {
+      root.removeAttribute("data-fonts");
+    };
+    var faces = [
+      '400 16px "Instrument Serif"', 'italic 400 16px "Instrument Serif"',
+      '400 16px "Inter Tight"', '500 16px "Inter Tight"', '600 16px "Inter Tight"',
+      '400 16px "IBM Plex Mono"', '500 16px "IBM Plex Mono"', '600 16px "IBM Plex Mono"'
+    ];
+    var loads = [];
+    for (var j = 0; j < faces.length; j++) loads.push(document.fonts.load(faces[j]));
+    Promise.all(loads).then(show, show);
+    window.setTimeout(show, 3000);
   }
   var y = parseInt(q.get("y") || "", 10);
   if (y > 0 && "scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
