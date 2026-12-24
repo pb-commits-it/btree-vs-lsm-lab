@@ -168,25 +168,40 @@ function startWorker(startupMs: number): Promise<Started> {
 /** Insert lab_page.js (same origin, so CSP script-src 'self' allows it) and open it, within
  * `pageLoadMs`: a load that neither completes nor fails in time is rejected, never left pending. */
 function openPageLab(pageLoadMs: number): Promise<Lab> {
+  // Once the deadline passes the load is abandoned: the element is removed and a late `load`
+  // never opens engines that nobody will use.
+  let abandoned = false;
+  let script: HTMLScriptElement | null = null;
   const opened = new Promise<PageLabEntry>((resolve, reject) => {
     const s = document.createElement("script");
+    script = s;
     s.src = "./lab_page.js";
     s.async = true;
     s.onload = () => {
+      if (abandoned) return;
       const entry = (globalThis as unknown as Record<string, PageLabEntry | undefined>)[PAGE_LAB_GLOBAL];
       if (entry) resolve(entry);
       else reject(new LabCallError({ code: "LOAD_FAILED", message: "lab_page.js did not provide the engines" }));
     };
-    s.onerror = () => reject(new LabCallError({ code: "LOAD_FAILED", message: "lab_page.js could not be loaded" }));
+    s.onerror = () => {
+      if (!abandoned) reject(new LabCallError({ code: "LOAD_FAILED", message: "lab_page.js could not be loaded" }));
+    };
     document.head.appendChild(s);
-  }).then((entry) => entry.open());
+  }).then((entry) => (abandoned ? Promise.reject(new LabCallError({ code: "LOAD_FAILED", message: "lab_page.js load abandoned" })) : entry.open()));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new LabCallError({ code: "LOAD_FAILED", message: `lab_page.js did not load within ${pageLoadMs / 1000} s` })),
-      pageLoadMs,
-    );
+    timer = setTimeout(() => {
+      abandoned = true;
+      const s = script as HTMLScriptElement | null;
+      if (s) {
+        s.onload = null;
+        s.onerror = null;
+        s.remove?.();
+      }
+      reject(new LabCallError({ code: "LOAD_FAILED", message: `lab_page.js did not load within ${pageLoadMs / 1000} s` }));
+    }, pageLoadMs);
   });
+  opened.catch(() => {});
   return Promise.race([opened, deadline]).finally(() => clearTimeout(timer));
 }
 

@@ -114,10 +114,19 @@ const doc = {
   pageLoads: 0,
   pageLoadFails: false,
   pageLoadStalls: false,
+  lateLoadMs: 0,
   createElement: () => ({}),
   head: {
     appendChild(s) {
       doc.pageLoads += 1;
+      if (doc.lateLoadMs > 0) {
+        // completes only after the caller's deadline has passed
+        setTimeout(() => {
+          globalThis.bvlPageLab = { open: async () => (doc.lateOpens++, pageLab) };
+          s.onload?.();
+        }, doc.lateLoadMs);
+        return;
+      }
       if (doc.pageLoadStalls) return; // neither load nor error ever fires
       setTimeout(() => {
         if (doc.pageLoadFails) return s.onerror?.();
@@ -137,6 +146,8 @@ function reset() {
   doc.pageLoads = 0;
   doc.pageLoadFails = false;
   doc.pageLoadStalls = false;
+  doc.lateLoadMs = 0;
+  doc.lateOpens = 0;
   pageLab.lastRunArg = null;
   delete globalThis.bvlPageLab;
 }
@@ -271,6 +282,16 @@ test("stalled page bundle after a worker failure: request rejects, a later call 
   const rb = await within(lab.listPresets(), 1000);
   check(rb.state === "resolved" && rb.value[0].where === "page", `a later call loads the bundle again and succeeds (${JSON.stringify(rb)})`);
   check(doc.pageLoads === 2, `page bundle load attempted twice (${doc.pageLoads})`);
+});
+
+test("a page bundle that loads after its deadline never opens engines", async () => {
+  reset();
+  FakeWorker.throwOnCreate = true;
+  doc.lateLoadMs = 200;
+  const r = await within(client.openLab({ pageLoadMs: 80 }), 1000);
+  check(r.state === "rejected" && r.error.code === "LOAD_FAILED", `openLab rejects at the deadline (${r.state} ${r.error?.code})`);
+  await sleep(300);
+  check(doc.lateOpens === 0, `late load did not open engines (${doc.lateOpens} opens)`);
 });
 
 test("a repeated request uses the arguments as first sent", async () => {
