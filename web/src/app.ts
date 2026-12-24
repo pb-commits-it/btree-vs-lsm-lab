@@ -4,6 +4,7 @@
 import { LabCallError, LabWasm } from "./wasm_bridge.js";
 import { compileEmbedded } from "./embedded_wasm.js";
 import { Compute } from "./compute.js";
+import { int } from "./format.js";
 import { MNAME, PROJ, ParetoChart, fmt, metricName, rafValue, type PointGroup } from "./pareto_svg.js";
 import { drawTrace } from "./trace_svg.js";
 import { Inspectors, TABS, type TabName } from "./inspectors.js";
@@ -39,7 +40,6 @@ function h<K extends keyof HTMLElementTagNameMap>(parent: Element | null, tag: K
   return e;
 }
 
-const int = (n: number) => Math.round(n).toLocaleString("en-US");
 const nextPaint = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 interface State {

@@ -9,6 +9,7 @@
 // visually hidden option carries the selected item's name with aria-posinset/aria-setsize.
 
 import { ENGINES, type BTreePageInfo, type EngineKey, type LabRunResult, type SstInfo } from "./types.js";
+import { int } from "./format.js";
 
 /** SAF to 2 decimals, or "—" when it is undefined (no live data at the end of the trace). */
 const safText = (v: number | null): string => (v === null ? "—" : v.toFixed(2));
@@ -36,7 +37,6 @@ function el<K extends keyof SVGElementTagNameMap>(parent: Element, tag: K, attrs
   return e;
 }
 
-const int = (n: number) => Math.round(n).toLocaleString("en-US");
 const r1 = (n: number) => String(Math.round(n * 10) / 10);
 
 function btreeLevelName(level: number, top: number): string {

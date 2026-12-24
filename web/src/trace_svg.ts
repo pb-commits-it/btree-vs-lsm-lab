@@ -2,6 +2,7 @@
 // scrubbed frame.
 
 import { ENGINES, ENGINE_KEYS, type ScrubFrame } from "./types.js";
+import { int } from "./format.js";
 
 const NS = "http://www.w3.org/2000/svg";
 const LINE_CLASS = { btree: "l-btree", leveled: "l-leveled", tiered: "l-tiered" } as const;
@@ -45,7 +46,7 @@ export function drawTrace(svg: SVGSVGElement, wrap: HTMLElement, frames: readonl
   }
   for (let q = 1; q < 8; q++) el(g, "line", { x1: X((ops * q) / 8), x2: X((ops * q) / 8), y1: m.t, y2: H - m.b, class: "s-grid-faint" });
   for (const op of [0, ops / 2, ops]) {
-    el(g, "text", { x: X(op), y: H - m.b + 13, "text-anchor": op === 0 ? "start" : op === ops ? "end" : "middle", class: "t-tick" }, Math.round(op).toLocaleString("en-US"));
+    el(g, "text", { x: X(op), y: H - m.b + 13, "text-anchor": op === 0 ? "start" : op === ops ? "end" : "middle", class: "t-tick" }, int(op));
   }
   const kk = Math.max(0, Math.min(frames.length - 1, k));
   const ends: { name: string; y: number; v: number }[] = [];

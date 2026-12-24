@@ -7,6 +7,7 @@
 import { LabCallError, type LabWasm } from "./wasm_bridge.js";
 import { PageMap, itemName, type MapItem } from "./heatmap_svg.js";
 import { drawFilterChart, pct } from "./filter_svg.js";
+import { int } from "./format.js";
 import {
   ENGINES,
   ENGINE_KEYS,
@@ -45,7 +46,6 @@ function h<K extends keyof HTMLElementTagNameMap>(parent: Element | null, tag: K
   return e;
 }
 
-const int = (n: number) => Math.round(n).toLocaleString("en-US");
 const nextPaint = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 function errorParts(e: unknown): { code: string; message: string } {
