@@ -82,4 +82,21 @@ echo "==> wasm32 build + wasm-opt + size/import gates"
 echo "==> wasm32 headless parity, fuzzing and memory stress"
 node "${ROOT}/tools/test_wasm_headless.mjs"
 
+if [ ! -x /usr/bin/google-chrome ] && [ -z "${CHROME_BIN:-}" ]; then
+  echo "ERROR: headless Chrome is required for the UI gate (install google-chrome or set CHROME_BIN)" >&2
+  exit 1
+fi
+
+echo "==> UI: npm ci (web/, pinned devDependencies, no install scripts)"
+env -u NODE_ENV npm --prefix "${ROOT}/web" ci --include=dev --ignore-scripts --no-audit --no-fund
+
+echo "==> UI: TypeScript strict type check"
+env -u NODE_ENV npm --prefix "${ROOT}/web" run typecheck
+
+echo "==> UI: build web/dist (WASM embedded in app.js)"
+env -u NODE_ENV npm --prefix "${ROOT}/web" run build
+
+echo "==> UI: headless Chrome DOM, CSP, layout, keyboard and axe-core gate"
+node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
+
 echo "verify.sh: ALL CHECKS PASSED"
