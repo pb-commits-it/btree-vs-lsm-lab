@@ -266,7 +266,7 @@
       </div>
       <div class="m-body">
         <h3>How pages are counted</h3>
-        <p>Every engine stores data in 4,096-byte pages and keeps its own LRU buffer of recently used pages (32 by default). A page read is counted only when the page is not in that buffer; a page write is counted when a dirty page is written back, a page splits, a MemTable is flushed or a compaction writes a new SSTable. Dirty B+Tree pages are written back every checkpoint interval and at the end of the trace.</p>
+        <p>Every engine stores data in 4,096-byte pages and keeps its own LRU buffer of recently used pages (32 by default). A page read is counted only when the page is not in that buffer; a page write is counted when a dirty page is written back (when it is evicted, every checkpoint interval and at the end of the trace), when a MemTable is flushed and when a compaction writes a new SSTable. A B+Tree split only dirties its two pages, which are written at their next writeback. An LSM lookup reads the filter page or pages holding the bits it probes, the index page holding the fence pointer it lands on and the data block.</p>
         <dl class="defs defs-1">
           <div><dt>WAF</dt><dd>Physical bytes written to 4 KiB pages divided by the logical key and value bytes the workload wrote.</dd></div>
           <div><dt>RAF</dt><dd>4 KiB pages read from disk per foreground operation. <b>point</b> is pages read by GETs per GET; <b>scan</b> is pages read by SCANs per SCAN. Reads done by compactions and by the write path are counted separately and are not in RAF.</dd></div>
