@@ -17,6 +17,7 @@ use crate::model::{
 use crate::sstable::{InternalEntry, Sstable, DATA_BLOCK_HEADER_BYTES};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::ops::Bound;
 
 /// Compaction layout strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,26 +33,29 @@ struct MemValue {
 }
 
 /// Cursor entry inside the lazy k-way merge heap for `SCAN`.
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ScanHeapItem {
-    key: Vec<u8>,
+///
+/// Borrows key/value bytes from the MemTable and SSTables (which are immutable during a scan),
+/// so shadowed versions and tombstones are never copied; only emitted results are cloned.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct ScanHeapItem<'a> {
+    key: &'a [u8],
     seq: u64,
-    value: Option<Vec<u8>>,
+    value: Option<&'a [u8]>,
     source_idx: usize,
 }
 
-impl Ord for ScanHeapItem {
+impl Ord for ScanHeapItem<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         // Max-heap: smaller key pops first; on equal key, higher seq pops first.
         other
             .key
-            .cmp(&self.key)
+            .cmp(self.key)
             .then_with(|| self.seq.cmp(&other.seq))
             .then_with(|| other.source_idx.cmp(&self.source_idx))
     }
 }
 
-impl PartialOrd for ScanHeapItem {
+impl PartialOrd for ScanHeapItem<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -59,10 +63,8 @@ impl PartialOrd for ScanHeapItem {
 
 #[derive(Debug, Clone)]
 enum ScanSource {
-    MemTable {
-        entries: Vec<InternalEntry>,
-        pos: usize,
-    },
+    /// MemTable cursor: the next entry is the first key strictly after the popped one.
+    MemTable,
     Sst {
         level: usize,
         sst_pos: usize,
@@ -402,11 +404,11 @@ impl LsmEngine {
         let input_count = inputs.len() as u32;
         let mut pages_read = 0u32;
         let mut raw_entries: Vec<InternalEntry> = Vec::new();
-        for sst in &inputs {
+        for sst in inputs {
             pages_read += sst.total_pages();
-            self.invalidate_sst_blocks(sst);
-            for blk in &sst.data_blocks {
-                raw_entries.extend(blk.entries.iter().cloned());
+            self.invalidate_sst_blocks(&sst);
+            for blk in sst.data_blocks {
+                raw_entries.extend(blk.entries);
             }
         }
         // Compaction reads bypass the LRU cache (`fill_cache = false`).
@@ -416,14 +418,11 @@ impl LsmEngine {
         // Sort by (key ASC, seq DESC) and keep only the newest version of each key.
         raw_entries.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| b.seq.cmp(&a.seq)));
 
+        // Keep only the first (newest) version of each key.
+        raw_entries.dedup_by(|later, first| later.key == first.key);
         let mut merged: Vec<InternalEntry> = Vec::with_capacity(raw_entries.len());
-        let mut last_seen_key: Option<Vec<u8>> = None;
         let mut tombstones_dropped = 0u32;
         for entry in raw_entries {
-            if last_seen_key.as_deref() == Some(entry.key.as_slice()) {
-                continue;
-            }
-            last_seen_key = Some(entry.key.clone());
             if entry.is_tombstone() && !self.has_deeper_leveled_overlap(dst_lvl, &entry.key) {
                 tombstones_dropped += 1;
                 continue;
@@ -549,11 +548,11 @@ impl LsmEngine {
         let oldest_input_seq = inputs.iter().map(|s| s.min_seq).min().unwrap_or(0);
         let mut pages_read = 0u32;
         let mut raw_entries: Vec<InternalEntry> = Vec::new();
-        for sst in &inputs {
+        for sst in inputs {
             pages_read += sst.total_pages();
-            self.invalidate_sst_blocks(sst);
-            for blk in &sst.data_blocks {
-                raw_entries.extend(blk.entries.iter().cloned());
+            self.invalidate_sst_blocks(&sst);
+            for blk in sst.data_blocks {
+                raw_entries.extend(blk.entries);
             }
         }
         self.stats.compaction_pages_read += pages_read as u64;
@@ -561,14 +560,11 @@ impl LsmEngine {
 
         raw_entries.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| b.seq.cmp(&a.seq)));
 
+        // Keep only the first (newest) version of each key.
+        raw_entries.dedup_by(|later, first| later.key == first.key);
         let mut merged: Vec<InternalEntry> = Vec::with_capacity(raw_entries.len());
-        let mut last_seen_key: Option<Vec<u8>> = None;
         let mut tombstones_dropped = 0u32;
         for entry in raw_entries {
-            if last_seen_key.as_deref() == Some(entry.key.as_slice()) {
-                continue;
-            }
-            last_seen_key = Some(entry.key.clone());
             if entry.is_tombstone()
                 && !self.has_older_tiered_overlap(dst_tier, oldest_input_seq, &entry.key)
             {
@@ -753,32 +749,42 @@ impl LsmEngine {
             return Vec::new();
         }
 
+        let leveled = self.strategy == CompactionStrategy::Leveled;
+        let levels = &self.levels;
+        let memtable = &self.memtable;
+        let pool = &mut self.pool;
+        let stats = &mut self.stats;
+
+        fn entry_item(e: &InternalEntry, source_idx: usize) -> ScanHeapItem<'_> {
+            ScanHeapItem {
+                key: e.key.as_slice(),
+                seq: e.seq,
+                value: e.value.as_deref(),
+                source_idx,
+            }
+        }
+        fn mem_item<'a>(
+            kv: Option<(&'a Vec<u8>, &'a MemValue)>,
+            source_idx: usize,
+        ) -> Option<ScanHeapItem<'a>> {
+            kv.map(|(k, mv)| ScanHeapItem {
+                key: k.as_slice(),
+                seq: mv.seq,
+                value: mv.value.as_deref(),
+                source_idx,
+            })
+        }
+
         let mut sources: Vec<ScanSource> = Vec::new();
-        let mut heap: BinaryHeap<ScanHeapItem> = BinaryHeap::new();
+        let mut heap: BinaryHeap<ScanHeapItem<'_>> = BinaryHeap::new();
 
         // 1. MemTable cursor starting at `start_key`.
-        let mem_entries: Vec<InternalEntry> = self
-            .memtable
-            .range(start_key.to_vec()..)
-            .map(|(k, mv)| InternalEntry {
-                key: k.clone(),
-                seq: mv.seq,
-                value: mv.value.clone(),
-            })
-            .collect();
-        if !mem_entries.is_empty() {
-            let first = mem_entries[0].clone();
-            let src_idx = sources.len();
-            sources.push(ScanSource::MemTable {
-                entries: mem_entries,
-                pos: 1,
-            });
-            heap.push(ScanHeapItem {
-                key: first.key,
-                seq: first.seq,
-                value: first.value,
-                source_idx: src_idx,
-            });
+        let first_mem = memtable
+            .range::<[u8], _>((Bound::Included(start_key), Bound::Unbounded))
+            .next();
+        if let Some(item) = mem_item(first_mem, sources.len()) {
+            sources.push(ScanSource::MemTable);
+            heap.push(item);
         }
 
         // 2. Open SSTable scan cursors:
@@ -786,111 +792,63 @@ impl LsmEngine {
         //      per level starting at the first SSTable with max_key >= start_key (RocksDB TwoLevelIterator).
         //    - Leveled L0 and all Size-Tiered tiers contain overlapping runs -> open every SSTable
         //      whose max_key >= start_key.
-        for lvl in 0..self.levels.len() {
-            if self.strategy == CompactionStrategy::Leveled && lvl >= 1 {
-                let first_sst =
-                    self.levels[lvl].partition_point(|s| s.max_key.as_slice() < start_key);
-                if first_sst < self.levels[lvl].len() {
-                    let (index_pid, index_pages, blk_opt, steps) = {
-                        let sst = &self.levels[lvl][first_sst];
-                        let (b, st) = sst.find_first_block_ge(start_key);
-                        (sst.block_page_id(1, 0), sst.index_pages, b, st)
-                    };
-                    if index_pages > 0 {
-                        self.pool
-                            .read_page(index_pid, ReadBucket::Scan, &mut self.stats);
-                    }
-                    self.stats.fence_probes += steps;
-
-                    if let Some(blk_idx) = blk_opt {
-                        let data_pid = self.levels[lvl][first_sst].block_page_id(0, blk_idx as u32);
-                        self.pool
-                            .read_page(data_pid, ReadBucket::Scan, &mut self.stats);
-
-                        let blk_entries = &self.levels[lvl][first_sst].data_blocks[blk_idx].entries;
-                        let entry_idx =
-                            blk_entries.partition_point(|e| e.key.as_slice() < start_key);
-                        if entry_idx < blk_entries.len() {
-                            let first = blk_entries[entry_idx].clone();
-                            let src_idx = sources.len();
-                            sources.push(ScanSource::Sst {
-                                level: lvl,
-                                sst_pos: first_sst,
-                                block_idx: blk_idx,
-                                entry_idx: entry_idx + 1,
-                                advance_level_run: true,
-                            });
-                            heap.push(ScanHeapItem {
-                                key: first.key,
-                                seq: first.seq,
-                                value: first.value,
-                                source_idx: src_idx,
-                            });
-                        }
-                    }
+        for (lvl, run) in levels.iter().enumerate() {
+            let concat = leveled && lvl >= 1;
+            let candidates: Vec<usize> = if concat {
+                let first_sst = run.partition_point(|s| s.max_key.as_slice() < start_key);
+                if first_sst < run.len() {
+                    vec![first_sst]
+                } else {
+                    Vec::new()
                 }
-                continue;
-            }
-
-            for sst_pos in 0..self.levels[lvl].len() {
-                if self.levels[lvl][sst_pos].max_key.as_slice() < start_key {
-                    continue;
+            } else {
+                (0..run.len())
+                    .filter(|&i| run[i].max_key.as_slice() >= start_key)
+                    .collect()
+            };
+            for sst_pos in candidates {
+                let sst = &run[sst_pos];
+                let (blk_opt, steps) = sst.find_first_block_ge(start_key);
+                if sst.index_pages > 0 {
+                    pool.read_page(sst.block_page_id(1, 0), ReadBucket::Scan, stats);
                 }
-                let (index_pid, index_pages, blk_opt, steps) = {
-                    let sst = &self.levels[lvl][sst_pos];
-                    let (b, st) = sst.find_first_block_ge(start_key);
-                    (sst.block_page_id(1, 0), sst.index_pages, b, st)
-                };
-                if index_pages > 0 {
-                    self.pool
-                        .read_page(index_pid, ReadBucket::Scan, &mut self.stats);
-                }
-                self.stats.fence_probes += steps;
-
+                stats.fence_probes += steps;
                 let Some(blk_idx) = blk_opt else {
                     continue;
                 };
-                let data_pid = self.levels[lvl][sst_pos].block_page_id(0, blk_idx as u32);
-                self.pool
-                    .read_page(data_pid, ReadBucket::Scan, &mut self.stats);
-
-                let blk_entries = &self.levels[lvl][sst_pos].data_blocks[blk_idx].entries;
+                pool.read_page(
+                    sst.block_page_id(0, blk_idx as u32),
+                    ReadBucket::Scan,
+                    stats,
+                );
+                let blk_entries = &sst.data_blocks[blk_idx].entries;
                 let entry_idx = blk_entries.partition_point(|e| e.key.as_slice() < start_key);
                 if entry_idx < blk_entries.len() {
-                    let first = blk_entries[entry_idx].clone();
                     let src_idx = sources.len();
                     sources.push(ScanSource::Sst {
                         level: lvl,
                         sst_pos,
                         block_idx: blk_idx,
                         entry_idx: entry_idx + 1,
-                        advance_level_run: false,
+                        advance_level_run: concat,
                     });
-                    heap.push(ScanHeapItem {
-                        key: first.key,
-                        seq: first.seq,
-                        value: first.value,
-                        source_idx: src_idx,
-                    });
+                    heap.push(entry_item(&blk_entries[entry_idx], src_idx));
                 }
             }
         }
 
         let mut results = Vec::with_capacity(limit.min(256));
-        let mut last_key: Option<Vec<u8>> = None;
+        let mut last_key: Option<&[u8]> = None;
 
         while let Some(item) = heap.pop() {
             // Advance this source lazily before inspecting the popped entry.
-            let next_entry = match &mut sources[item.source_idx] {
-                ScanSource::MemTable { entries, pos } => {
-                    if *pos < entries.len() {
-                        let e = entries[*pos].clone();
-                        *pos += 1;
-                        Some(e)
-                    } else {
-                        None
-                    }
-                }
+            let next_item = match &mut sources[item.source_idx] {
+                ScanSource::MemTable => mem_item(
+                    memtable
+                        .range::<[u8], _>((Bound::Excluded(item.key), Bound::Unbounded))
+                        .next(),
+                    item.source_idx,
+                ),
                 ScanSource::Sst {
                     level,
                     sst_pos,
@@ -898,63 +856,57 @@ impl LsmEngine {
                     entry_idx,
                     advance_level_run,
                 } => {
-                    let sst = &self.levels[*level][*sst_pos];
+                    let run = &levels[*level];
+                    let sst = &run[*sst_pos];
                     if *entry_idx < sst.data_blocks[*block_idx].entries.len() {
-                        let e = sst.data_blocks[*block_idx].entries[*entry_idx].clone();
+                        let e = &sst.data_blocks[*block_idx].entries[*entry_idx];
                         *entry_idx += 1;
-                        Some(e)
+                        Some(entry_item(e, item.source_idx))
                     } else if *block_idx + 1 < sst.data_blocks.len() {
                         *block_idx += 1;
                         *entry_idx = 1;
-                        let next_blk = *block_idx;
-                        let pid = sst.block_page_id(0, next_blk as u32);
-                        self.pool.read_page(pid, ReadBucket::Scan, &mut self.stats);
-                        let e =
-                            self.levels[*level][*sst_pos].data_blocks[next_blk].entries[0].clone();
-                        Some(e)
-                    } else if *advance_level_run && *sst_pos + 1 < self.levels[*level].len() {
+                        let pid = sst.block_page_id(0, *block_idx as u32);
+                        pool.read_page(pid, ReadBucket::Scan, stats);
+                        Some(entry_item(
+                            &sst.data_blocks[*block_idx].entries[0],
+                            item.source_idx,
+                        ))
+                    } else if *advance_level_run && *sst_pos + 1 < run.len() {
                         *sst_pos += 1;
                         *block_idx = 0;
                         *entry_idx = 1;
-                        let next_sst = &self.levels[*level][*sst_pos];
+                        let next_sst = &run[*sst_pos];
                         if next_sst.index_pages > 0 {
-                            let idx_pid = next_sst.block_page_id(1, 0);
-                            self.pool
-                                .read_page(idx_pid, ReadBucket::Scan, &mut self.stats);
+                            pool.read_page(next_sst.block_page_id(1, 0), ReadBucket::Scan, stats);
                         }
-                        let data_pid = next_sst.block_page_id(0, 0);
-                        self.pool
-                            .read_page(data_pid, ReadBucket::Scan, &mut self.stats);
-                        let e = self.levels[*level][*sst_pos].data_blocks[0].entries[0].clone();
-                        Some(e)
+                        pool.read_page(next_sst.block_page_id(0, 0), ReadBucket::Scan, stats);
+                        Some(entry_item(
+                            &next_sst.data_blocks[0].entries[0],
+                            item.source_idx,
+                        ))
                     } else {
                         None
                     }
                 }
             };
-            if let Some(ne) = next_entry {
-                heap.push(ScanHeapItem {
-                    key: ne.key,
-                    seq: ne.seq,
-                    value: ne.value,
-                    source_idx: item.source_idx,
-                });
+            if let Some(ni) = next_item {
+                heap.push(ni);
             }
 
-            if last_key.as_deref() == Some(item.key.as_slice()) {
+            if last_key == Some(item.key) {
                 continue;
             }
-            last_key = Some(item.key.clone());
+            last_key = Some(item.key);
 
             match item.value {
                 Some(val) => {
-                    results.push((item.key, val));
+                    results.push((item.key.to_vec(), val.to_vec()));
                     if results.len() >= limit {
                         break;
                     }
                 }
                 None => {
-                    self.stats.tombstones_scanned += 1;
+                    stats.tombstones_scanned += 1;
                 }
             }
         }
@@ -964,25 +916,35 @@ impl LsmEngine {
 
     /// Full ordered live dump for end-of-trace oracle verification (does not charge stats).
     pub fn dump_all_live(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let mut merged: BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)> = BTreeMap::new();
+        self.dump_all_live_refs()
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect()
+    }
+
+    /// Borrowed variant of [`Self::dump_all_live`] (no key/value copies).
+    pub fn dump_all_live_refs(&self) -> Vec<(&[u8], &[u8])> {
+        let mut merged: BTreeMap<&[u8], (u64, Option<&[u8]>)> = BTreeMap::new();
         for lvl in &self.levels {
             for sst in lvl {
                 for blk in &sst.data_blocks {
                     for e in &blk.entries {
                         let replace = merged
-                            .get(&e.key)
+                            .get(e.key.as_slice())
                             .is_none_or(|(prev_seq, _)| e.seq > *prev_seq);
                         if replace {
-                            merged.insert(e.key.clone(), (e.seq, e.value.clone()));
+                            merged.insert(e.key.as_slice(), (e.seq, e.value.as_deref()));
                         }
                     }
                 }
             }
         }
         for (k, mv) in &self.memtable {
-            let replace = merged.get(k).is_none_or(|(prev_seq, _)| mv.seq > *prev_seq);
+            let replace = merged
+                .get(k.as_slice())
+                .is_none_or(|(prev_seq, _)| mv.seq > *prev_seq);
             if replace {
-                merged.insert(k.clone(), (mv.seq, mv.value.clone()));
+                merged.insert(k.as_slice(), (mv.seq, mv.value.as_deref()));
             }
         }
         merged

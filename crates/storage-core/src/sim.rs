@@ -7,6 +7,7 @@ use crate::model::{
     EngineFrameMetrics, EngineKind, EngineResult, IoStats, LabConfig, LabError, LabRunResult,
     ScrubFrame, WorkloadOp,
 };
+use crate::sha256::{to_hex, Sha256};
 use crate::workload::generate_workload;
 use std::collections::BTreeMap;
 
@@ -157,7 +158,7 @@ pub fn run_three_engines_on_ops(
                 op_idx: (idx + 1) as u32,
                 live_keys: live_keys as u32,
                 btree: frame_metrics(
-                    btree.stats(),
+                    &btree.stats(),
                     cfg.wal_enabled,
                     btree.level_pages(),
                     EngineKind::SlottedBtree,
@@ -191,33 +192,43 @@ pub fn run_three_engines_on_ops(
     // End-of-trace full-keyspace equivalence check against ground-truth oracle.
     if verify_oracle {
         oracle_checks += 1;
-        let expected_all: Vec<(Vec<u8>, Vec<u8>)> = oracle.into_iter().collect();
-        let d_b = btree.dump_all_live();
-        let d_l = leveled.dump_all_live();
-        let d_t = tiered.dump_all_live();
-        if d_b != expected_all || d_l != expected_all || d_t != expected_all {
+        // Borrowed dumps compared entry-by-entry against the oracle: no copies of the live
+        // dataset are made (keeps peak wasm32 linear memory well inside the 32 MiB cap).
+        let check = |dump: Vec<(&[u8], &[u8])>| {
+            let ok = dump.len() == oracle.len()
+                && dump
+                    .iter()
+                    .zip(oracle.iter())
+                    .all(|((k, v), (ok_k, ok_v))| *k == ok_k.as_slice() && *v == ok_v.as_slice());
+            (ok, dump.len())
+        };
+        let (ok_b, len_b) = check(btree.dump_all_live_refs());
+        let (ok_l, len_l) = check(leveled.dump_all_live_refs());
+        let (ok_t, len_t) = check(tiered.dump_all_live_refs());
+        if !(ok_b && ok_l && ok_t) {
             oracle_mismatches += 1;
             if oracle_first_mismatch.is_none() {
                 oracle_first_mismatch = Some(format!(
                     "final DUMP: exp={} btree={}({}) leveled={}({}) tiered={}({})",
-                    expected_all.len(),
-                    d_b == expected_all,
-                    d_b.len(),
-                    d_l == expected_all,
-                    d_l.len(),
-                    d_t == expected_all,
-                    d_t.len()
+                    oracle.len(),
+                    ok_b,
+                    len_b,
+                    ok_l,
+                    len_l,
+                    ok_t,
+                    len_t
                 ));
             }
         }
     }
+    drop(oracle);
 
     frames.push(ScrubFrame {
         frame_idx: frames.len() as u16,
         op_idx: final_op,
         live_keys: live_keys as u32,
         btree: frame_metrics(
-            btree.stats(),
+            &btree.stats(),
             cfg.wal_enabled,
             btree.level_pages(),
             EngineKind::SlottedBtree,
@@ -246,7 +257,7 @@ pub fn run_three_engines_on_ops(
     let leveled_res = leveled.snapshot();
     let tiered_res = tiered.snapshot();
 
-    Ok(LabRunResult {
+    let mut result = LabRunResult {
         config: cfg.clone(),
         ops_executed: final_op,
         oracle_checks,
@@ -258,7 +269,47 @@ pub fn run_three_engines_on_ops(
         frames,
         events,
         digest_sha256: String::new(),
-    })
+    };
+    result.digest_sha256 = canonical_run_digest(&result)?;
+    Ok(result)
+}
+
+/// Domain-separation prefix hashed ahead of the canonical JSON body.
+pub const RUN_DIGEST_DOMAIN: &[u8] = b"btree-vs-lsm-lab/run-digest/v1\n";
+
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Canonical, target-independent SHA-256 digest of a three-engine run.
+///
+/// The digest covers `RUN_DIGEST_DOMAIN` followed by the compact `serde_json` encoding of the
+/// result with `digest_sha256` set to the empty string. The encoding is canonical because:
+/// every field is a fixed-width integer (`u8`..`u64`, never `usize`), `bool`, `String`,
+/// `f64`, `Option`, or `Vec` of those; struct fields serialize in declaration order; no maps
+/// are present; and `f64` values use the shortest round-trip decimal form (non-finite values
+/// would encode as `null`), which is identical on `x86_64` and `wasm32`.
+pub fn canonical_run_digest(result: &LabRunResult) -> Result<String, LabError> {
+    let mut w = HashWriter(Sha256::new());
+    w.0.update(RUN_DIGEST_DOMAIN);
+    let ser = if result.digest_sha256.is_empty() {
+        serde_json::to_writer(&mut w, result)
+    } else {
+        let mut copy = result.clone();
+        copy.digest_sha256.clear();
+        serde_json::to_writer(&mut w, &copy)
+    };
+    ser.map_err(|e| LabError::invalid("DIGEST_SERIALIZE", e.to_string()))?;
+    Ok(to_hex(&w.0.finalize()))
 }
 
 /// Fast single-engine execution without oracle or scrub frames (used by Pareto sweep).

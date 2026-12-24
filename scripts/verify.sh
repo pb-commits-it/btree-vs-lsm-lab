@@ -66,4 +66,20 @@ fi
 run_rust_checks "+1.85.0"
 run_rust_checks "+stable"
 
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: node >= 22 is required for the wasm32 parity harness" >&2
+  exit 1
+fi
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [ "${NODE_MAJOR}" -lt 22 ]; then
+  echo "ERROR: node >= 22 is required (found $(node --version))" >&2
+  exit 1
+fi
+
+echo "==> wasm32 build + wasm-opt + size/import gates"
+"${ROOT}/scripts/build_wasm.sh"
+
+echo "==> wasm32 headless parity, fuzzing and memory stress"
+node "${ROOT}/tools/test_wasm_headless.mjs"
+
 echo "verify.sh: ALL CHECKS PASSED"

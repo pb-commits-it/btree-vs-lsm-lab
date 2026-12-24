@@ -334,7 +334,6 @@ impl SlottedBTreeEngine {
         }
 
         self.maybe_checkpoint();
-        self.refresh_space_accounting();
     }
 
     fn split_leaf_and_propagate(
@@ -592,7 +591,6 @@ impl SlottedBTreeEngine {
         }
 
         self.maybe_checkpoint();
-        self.refresh_space_accounting();
     }
 
     fn try_eager_merge_leaf(&mut self, op_idx: u32, leaf_id: u32, parent_id: u32) {
@@ -729,6 +727,14 @@ impl SlottedBTreeEngine {
 
     /// Full ordered key-value dump for end-of-trace oracle verification (does not charge stats).
     pub fn dump_all_live(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.dump_all_live_refs()
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect()
+    }
+
+    /// Borrowed variant of [`Self::dump_all_live`] (no key/value copies).
+    pub fn dump_all_live_refs(&self) -> Vec<(&[u8], &[u8])> {
         // Walk down leftmost branch to leftmost leaf, then follow right_sibling.
         let mut curr = self.root_id;
         loop {
@@ -742,7 +748,7 @@ impl SlottedBTreeEngine {
             let page = &self.pages[&curr];
             if let PageBody::Leaf(ref entries) = page.body {
                 for e in entries {
-                    out.push((e.key.clone(), e.value.clone()));
+                    out.push((e.key.as_slice(), e.value.as_slice()));
                 }
             }
             curr = page.right_sibling;
@@ -757,6 +763,15 @@ impl SlottedBTreeEngine {
     }
 
     fn refresh_space_accounting(&mut self) {
+        let mut stats = core::mem::take(&mut self.stats);
+        self.apply_space_accounting(&mut stats);
+        self.stats = stats;
+    }
+
+    /// Fill the space-related fields of `stats` from the current page set. These fields are
+    /// pure functions of the pages, so they are derived when observed (`stats`, `snapshot`)
+    /// instead of after every operation (which was O(entries) per PUT/DELETE).
+    fn apply_space_accounting(&self, stats: &mut IoStats) {
         let mut leaf_pages = 0u64;
         let mut internal_pages = 0u64;
         let mut dead_bytes = 0u64;
@@ -777,19 +792,22 @@ impl SlottedBTreeEngine {
                 }
             }
         }
-        self.stats.live_logical_bytes = live_logical;
-        self.stats.live_key_count = live_keys;
-        self.stats.data_bytes_total = leaf_pages * (PAGE_SIZE as u64);
-        self.stats.index_bytes_total = internal_pages * (PAGE_SIZE as u64);
-        self.stats.filter_bytes_total = 0;
-        self.stats.disk_bytes_total = (leaf_pages + internal_pages) * (PAGE_SIZE as u64);
-        self.stats.memtable_bytes = 0;
-        self.stats.dead_or_obsolete_bytes = dead_bytes;
-        self.stats.tombstone_bytes = 0;
+        stats.live_logical_bytes = live_logical;
+        stats.live_key_count = live_keys;
+        stats.data_bytes_total = leaf_pages * (PAGE_SIZE as u64);
+        stats.index_bytes_total = internal_pages * (PAGE_SIZE as u64);
+        stats.filter_bytes_total = 0;
+        stats.disk_bytes_total = (leaf_pages + internal_pages) * (PAGE_SIZE as u64);
+        stats.memtable_bytes = 0;
+        stats.dead_or_obsolete_bytes = dead_bytes;
+        stats.tombstone_bytes = 0;
     }
 
-    pub fn stats(&self) -> &IoStats {
-        &self.stats
+    /// Current statistics with space accounting derived from the live page set.
+    pub fn stats(&self) -> IoStats {
+        let mut stats = self.stats.clone();
+        self.apply_space_accounting(&mut stats);
+        stats
     }
 
     pub fn tree_height(&self) -> u8 {
@@ -817,22 +835,23 @@ impl SlottedBTreeEngine {
         let mut page_infos: Vec<BTreePageInfo> =
             self.pages.values().map(SlottedPage::to_info).collect();
         page_infos.sort_by_key(|p| (core::cmp::Reverse(p.level), p.page_id));
+        let stats = self.stats();
         EngineResult {
             engine: EngineKind::SlottedBtree,
             label: EngineKind::SlottedBtree.label().to_string(),
-            stats: self.stats.clone(),
-            waf: self.stats.waf(self.wal_enabled),
-            waf_data: self.stats.waf_data(),
-            waf_with_wal: self.stats.waf_with_wal(),
-            raf: self.stats.raf(),
-            point_raf: self.stats.point_raf(),
-            scan_raf: self.stats.scan_raf(),
-            saf: self.stats.saf(),
+            waf: stats.waf(self.wal_enabled),
+            waf_data: stats.waf_data(),
+            waf_with_wal: stats.waf_with_wal(),
+            raf: stats.raf(),
+            point_raf: stats.point_raf(),
+            scan_raf: stats.scan_raf(),
+            saf: stats.saf(),
             filter_fpr: None,
             tree_height: self.tree_height(),
             btree_pages: page_infos,
             sstables: Vec::new(),
             level_pages: self.level_pages(),
+            stats,
         }
     }
 }

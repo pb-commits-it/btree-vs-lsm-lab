@@ -6,6 +6,11 @@ use std::fmt;
 /// Physical page and SSTable block size in bytes.
 pub const PAGE_SIZE: usize = 4096;
 
+/// Cap on `ops * (key_bytes + value_bytes)`: bounds peak memory of a three-engine lockstep run
+/// (trace + oracle + 3 engines) so it fits the 32 MiB wasm32 linear-memory limit. Admits the
+/// maximum `ops = 12,000` at the default 16 B keys / 256 B values.
+pub const MAX_TRACE_PAYLOAD_BYTES: u64 = 3_276_800;
+
 /// Storage engine variant under comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +86,7 @@ pub enum ReadBucket {
 
 /// Complete configuration for running the three storage engines side-by-side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LabConfig {
     pub preset_slug: String,
     pub seed: u64,
@@ -197,6 +202,16 @@ impl LabConfig {
             return Err(LabError::invalid(
                 "INVALID_VALUE_BYTES",
                 "value_bytes must be in 16..=1024",
+            ));
+        }
+        let trace_bytes =
+            u64::from(self.ops) * (u64::from(self.key_bytes) + u64::from(self.value_bytes));
+        if trace_bytes > MAX_TRACE_PAYLOAD_BYTES {
+            return Err(LabError::invalid(
+                "INVALID_TRACE_BUDGET",
+                format!(
+                    "ops * (key_bytes + value_bytes) = {trace_bytes} exceeds {MAX_TRACE_PAYLOAD_BYTES}"
+                ),
             ));
         }
         if !(1..=256).contains(&self.scan_limit) {
