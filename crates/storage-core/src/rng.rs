@@ -42,15 +42,13 @@ impl SplitMix64 {
 pub fn hash64(seed: u64, bytes: &[u8]) -> u64 {
     let mut h =
         seed ^ 0xA076_1D64_78BD_642F ^ (bytes.len() as u64).wrapping_mul(0xE703_7ED1_A0B4_28DB);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(chunk);
-        let v = u64::from_le_bytes(arr);
+    let mut rem = bytes;
+    while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        let v = u64::from_le_bytes(*word);
         h ^= v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h = h.rotate_left(27).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        rem = rest;
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -66,12 +64,46 @@ pub fn hash64(seed: u64, bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
+/// [`hash64`] under several seeds at once, reading `bytes` a single time.
+/// `hash64_multi([s0, s1, ..], bytes)[i] == hash64(s_i, bytes)`.
+pub fn hash64_multi<const N: usize>(seeds: [u64; N], bytes: &[u8]) -> [u64; N] {
+    let len_mix = (bytes.len() as u64).wrapping_mul(0xE703_7ED1_A0B4_28DB);
+    let mut h = seeds.map(|seed| seed ^ 0xA076_1D64_78BD_642F ^ len_mix);
+    let mut rem = bytes;
+    while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        let v = u64::from_le_bytes(*word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for x in &mut h {
+            *x = (*x ^ v).rotate_left(27).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
+        rem = rest;
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        let t = tail.wrapping_mul(0x94D0_49BB_1331_11EB);
+        for x in &mut h {
+            *x = (*x ^ t).rotate_left(31).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    h.map(|mut x| {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    })
+}
+
 /// Independent pair of deterministic 64-bit hashes.
 pub fn hash128(seed: u64, bytes: &[u8]) -> (u64, u64) {
-    let h1 = hash64(seed, bytes);
-    let h2 = hash64(seed ^ 0xD6E8_FEB8_6659_FD93, bytes);
+    let [h1, h2] = hash64_multi([seed, seed ^ HASH128_SECOND_SEED_XOR], bytes);
     (h1, h2)
 }
+
+/// Seed tweak for the second half of [`hash128`].
+pub const HASH128_SECOND_SEED_XOR: u64 = 0xD6E8_FEB8_6659_FD93;
 
 /// Pure-Rust deterministic natural logarithm for positive finite `x`.
 ///
@@ -195,6 +227,29 @@ impl ZipfianSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash64_multi_matches_single_seed_hash64() {
+        let keys: [&[u8]; 6] = [
+            b"",
+            b"a",
+            b"1234567",
+            b"12345678",
+            b"k000000000000042",
+            &[0xff; 23],
+        ];
+        for key in keys {
+            for seed in [0u64, 1, 42, u64::MAX, 0x9E37_79B9_7F4A_7C15] {
+                let [a, b, c] = hash64_multi([seed, seed ^ 7, !seed], key);
+                assert_eq!(a, hash64(seed, key));
+                assert_eq!(b, hash64(seed ^ 7, key));
+                assert_eq!(c, hash64(!seed, key));
+                let (h1, h2) = hash128(seed, key);
+                assert_eq!(h1, hash64(seed, key));
+                assert_eq!(h2, hash64(seed ^ 0xD6E8_FEB8_6659_FD93, key));
+            }
+        }
+    }
 
     #[test]
     fn det_math_matches_std_within_tight_tolerance() {

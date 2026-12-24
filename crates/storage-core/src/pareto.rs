@@ -1,7 +1,7 @@
 //! Pinned 13-point RUM sweep plus the 3 active engine points, with the exact 3D
 //! non-dominated set over `(WAF, RAF, SAF)` and 2D lower-left frontiers.
 //!
-//! Every point runs `run_single_engine_fast` (oracle and scrub recorder off) on the SAME
+//! Every point runs `run_single_engine_metrics` (oracle, scrub recorder and inspector lists off) on the SAME
 //! operation trace generated from the active configuration; each sweep point overrides only
 //! its pinned engine parameters.
 //!
@@ -21,7 +21,7 @@
 //! duplicates are all kept. Any non-finite `WAF`/`SAF` value ranks as `+inf`.
 
 use crate::model::{EngineKind, FilterKind, LabConfig, LabError, WorkloadOp};
-use crate::sim::run_single_engine_fast;
+use crate::sim::run_single_engine_metrics;
 use crate::workload::generate_workload;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -352,7 +352,7 @@ pub fn run_pareto_on_ops(cfg: &LabConfig, ops: &[WorkloadOp]) -> Result<ParetoRe
 
     for (i, spec) in PINNED_SWEEP.iter().enumerate() {
         let pcfg = spec.apply(cfg);
-        let res = run_single_engine_fast(spec.engine(), &pcfg, ops, live_keys, live_bytes)?;
+        let res = run_single_engine_metrics(spec.engine(), &pcfg, ops, live_keys, live_bytes)?;
         points.push(make_point(i as u8, PointSource::Sweep, *spec, &pcfg, &res));
     }
 
@@ -376,7 +376,7 @@ pub fn run_pareto_on_ops(cfg: &LabConfig, ops: &[WorkloadOp]) -> Result<ParetoRe
                 p
             }
             None => {
-                let res = run_single_engine_fast(engine, cfg, ops, live_keys, live_bytes)?;
+                let res = run_single_engine_metrics(engine, cfg, ops, live_keys, live_bytes)?;
                 make_point(index, PointSource::Active, spec, cfg, &res)
             }
         };

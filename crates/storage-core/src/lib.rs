@@ -4,6 +4,7 @@
 
 pub mod btree;
 pub mod buffer_pool;
+pub mod bytes;
 pub mod filter;
 pub mod lsm;
 pub mod model;
@@ -22,7 +23,8 @@ pub use model::{
 };
 pub use pareto::{run_pareto, run_pareto_on_ops, ParetoPoint, ParetoResult};
 pub use sim::{
-    canonical_run_digest, run_single_engine_fast, run_three_engines, run_three_engines_on_ops,
+    canonical_run_digest, run_single_engine_fast, run_single_engine_metrics, run_three_engines,
+    run_three_engines_canonical, run_three_engines_on_ops,
 };
 pub use workload::{generate_workload, list_presets, preset_by_slug};
 

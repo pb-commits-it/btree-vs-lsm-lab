@@ -1,9 +1,10 @@
 //! Deterministic bounded LRU 4 KiB page / block buffer pool.
 //!
-//! Uses `BTreeMap` exclusively for cross-target determinism.
+//! Uses ordered containers only (a page-id-sorted `Vec` and a `VecDeque`; no hashing) for
+//! cross-target determinism.
 
 use crate::model::{IoStats, ReadBucket};
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
@@ -11,13 +12,70 @@ struct CacheEntry {
     dirty: bool,
 }
 
+/// Resident pages as a `Vec` sorted by page id (binary-searched). Pools hold at most a few
+/// hundred pages, where this beats a `BTreeMap` on lookups and is cheap to update.
+#[derive(Debug, Clone, Default)]
+struct Resident {
+    slots: Vec<(u64, CacheEntry)>,
+}
+
+impl Resident {
+    fn find(&self, page_id: u64) -> Result<usize, usize> {
+        self.slots.binary_search_by(|(pid, _)| pid.cmp(&page_id))
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn get(&self, page_id: &u64) -> Option<&CacheEntry> {
+        self.find(*page_id).ok().map(|i| &self.slots[i].1)
+    }
+
+    fn get_mut(&mut self, page_id: &u64) -> Option<&mut CacheEntry> {
+        self.find(*page_id).ok().map(|i| &mut self.slots[i].1)
+    }
+
+    fn insert(&mut self, page_id: u64, entry: CacheEntry) {
+        match self.find(page_id) {
+            Ok(i) => self.slots[i].1 = entry,
+            Err(i) => self.slots.insert(i, (page_id, entry)),
+        }
+    }
+
+    fn remove(&mut self, page_id: &u64) -> Option<CacheEntry> {
+        self.find(*page_id).ok().map(|i| self.slots.remove(i).1)
+    }
+
+    /// Remove every page with id in `lo..hi`.
+    fn remove_range(&mut self, lo: u64, hi: u64) {
+        let start = self.slots.partition_point(|(pid, _)| *pid < lo);
+        let end = self.slots.partition_point(|(pid, _)| *pid < hi);
+        if start < end {
+            self.slots.drain(start..end);
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &CacheEntry> {
+        self.slots.iter().map(|(_, e)| e)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut CacheEntry> {
+        self.slots.iter_mut().map(|(_, e)| e)
+    }
+}
+
 /// Independent per-engine LRU buffer pool tracking exact 4 KiB page reads & dirty evictions.
+///
+/// Recency is kept in a tick-ordered queue of `(tick, page_id)` touches. A touch appends a new
+/// record and leaves the previous one behind as stale (its tick no longer matches the entry),
+/// so the least-recently-used page is always the first non-stale record at the front.
 #[derive(Debug, Clone)]
 pub struct BufferPool {
     capacity: usize,
     tick: u64,
-    entries: BTreeMap<u64, CacheEntry>,
-    lru_order: BTreeMap<u64, u64>,
+    entries: Resident,
+    lru_order: VecDeque<(u64, u64)>,
 }
 
 impl BufferPool {
@@ -25,8 +83,8 @@ impl BufferPool {
         Self {
             capacity: capacity_pages,
             tick: 0,
-            entries: BTreeMap::new(),
-            lru_order: BTreeMap::new(),
+            entries: Resident::default(),
+            lru_order: VecDeque::new(),
         }
     }
 
@@ -35,17 +93,34 @@ impl BufferPool {
         self.tick
     }
 
+    /// Append a recency record and drop stale ones once they outnumber the live entries.
+    fn push_touch(&mut self, tick: u64, page_id: u64) {
+        self.lru_order.push_back((tick, page_id));
+        if self.lru_order.len() > 8 * self.capacity + 256 {
+            let entries = &self.entries;
+            self.lru_order
+                .retain(|&(t, pid)| entries.get(&pid).is_some_and(|e| e.last_tick == t));
+        }
+    }
+
     fn evict_one_if_full(&mut self, stats: &mut IoStats) {
         if self.capacity == 0 || self.entries.len() < self.capacity {
             return;
         }
-        if let Some((&oldest_tick, &victim_pid)) = self.lru_order.iter().next() {
-            self.lru_order.remove(&oldest_tick);
+        while let Some((tick, victim_pid)) = self.lru_order.pop_front() {
+            let live = self
+                .entries
+                .get(&victim_pid)
+                .is_some_and(|e| e.last_tick == tick);
+            if !live {
+                continue;
+            }
             if let Some(victim) = self.entries.remove(&victim_pid) {
                 if victim.dirty {
                     stats.physical_pages_written += 1;
                 }
             }
+            break;
         }
     }
 
@@ -57,12 +132,10 @@ impl BufferPool {
             return true;
         }
         if let Some(entry) = self.entries.get_mut(&page_id) {
-            let old_tick = entry.last_tick;
-            self.lru_order.remove(&old_tick);
             self.tick += 1;
             let new_tick = self.tick;
             entry.last_tick = new_tick;
-            self.lru_order.insert(new_tick, page_id);
+            self.push_touch(new_tick, page_id);
             stats.cache_hits += 1;
             return false;
         }
@@ -77,7 +150,7 @@ impl BufferPool {
                 dirty: false,
             },
         );
-        self.lru_order.insert(t, page_id);
+        self.push_touch(t, page_id);
         true
     }
 
@@ -88,13 +161,11 @@ impl BufferPool {
             return;
         }
         if let Some(entry) = self.entries.get_mut(&page_id) {
-            let old_tick = entry.last_tick;
-            self.lru_order.remove(&old_tick);
             self.tick += 1;
             let new_tick = self.tick;
             entry.last_tick = new_tick;
             entry.dirty = true;
-            self.lru_order.insert(new_tick, page_id);
+            self.push_touch(new_tick, page_id);
             return;
         }
         self.evict_one_if_full(stats);
@@ -106,7 +177,7 @@ impl BufferPool {
                 dirty: true,
             },
         );
-        self.lru_order.insert(t, page_id);
+        self.push_touch(t, page_id);
     }
 
     /// Flush all currently dirty pages to disk (checkpoint / mandatory end-of-trace durability).
@@ -124,9 +195,14 @@ impl BufferPool {
 
     /// Remove a cached page/block without writing (e.g. deleted compacted SSTable or freed page).
     pub fn invalidate(&mut self, page_id: u64) {
-        if let Some(entry) = self.entries.remove(&page_id) {
-            self.lru_order.remove(&entry.last_tick);
-        }
+        // Any queued recency record for this page becomes stale and is skipped later.
+        self.entries.remove(&page_id);
+    }
+
+    /// Remove every cached page whose id lies in `lo..hi` (same as calling [`Self::invalidate`]
+    /// on each of them).
+    pub fn invalidate_range(&mut self, lo: u64, hi: u64) {
+        self.entries.remove_range(lo, hi);
     }
 
     pub fn dirty_count(&self) -> usize {

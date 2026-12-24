@@ -221,7 +221,22 @@ pub fn list_presets_json() -> String {
 
 /// JSON for `lab_run_three` given raw input bytes.
 pub fn run_three_json(input: Vec<u8>) -> String {
-    envelope(parse_config(input).and_then(|c| storage_core::run_three_engines(&c)))
+    // The core returns the result's canonical compact JSON alongside it (one serialization
+    // pass for both the digest and the response); wrap it exactly like `ok_json` would.
+    let run = parse_config(input).and_then(|c| storage_core::run_three_engines_canonical(&c));
+    match run {
+        Ok((_, data)) => {
+            const HEAD: &[u8] = b"{\"ok\":true,\"data\":";
+            let mut out = Vec::with_capacity(HEAD.len() + data.len() + 1);
+            out.extend_from_slice(HEAD);
+            out.extend_from_slice(&data);
+            out.push(b'}');
+            String::from_utf8(out).unwrap_or_else(|_| {
+                error_json(&LabError::invalid("SERIALIZE", "response is not UTF-8"))
+            })
+        }
+        Err(e) => error_json(&e),
+    }
 }
 
 /// JSON for `lab_run_pareto` given raw input bytes.
@@ -439,6 +454,15 @@ mod tests {
             &probe_filter_json(10, 10, 300, 1),
             "INVALID_BPK"
         ));
+    }
+
+    #[test]
+    fn run_three_response_equals_envelope_of_core_result() {
+        for preset in storage_core::list_presets() {
+            let input = serde_json::to_vec(&preset.config).expect("config json");
+            let expected = ok_json(&storage_core::run_three_engines(&preset.config).expect("run"));
+            assert_eq!(run_three_json(input), expected, "{}", preset.slug);
+        }
     }
 
     #[test]

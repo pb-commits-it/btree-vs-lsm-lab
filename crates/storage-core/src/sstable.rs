@@ -1,5 +1,6 @@
 //! Immutable 4,096-byte block-aligned SSTables with fence pointers and Bloom/Ribbon filters.
 
+use crate::bytes;
 use crate::filter::SstFilter;
 use crate::model::{FilterKind, SstInfo, PAGE_SIZE};
 use std::collections::BTreeSet;
@@ -88,6 +89,7 @@ impl Sstable {
         let mut payload_bytes = 0u64;
         let mut tombstone_bytes = 0u64;
 
+        let total = entries.len();
         let mut data_blocks: Vec<DataBlock> = Vec::new();
         let mut cur_entries: Vec<InternalEntry> = Vec::new();
         let mut cur_bytes = DATA_BLOCK_HEADER_BYTES;
@@ -106,13 +108,15 @@ impl Sstable {
             if !cur_entries.is_empty() && cur_bytes + eb > PAGE_SIZE {
                 let b_min = cur_entries[0].key.clone();
                 let b_max = cur_entries[cur_entries.len() - 1].key.clone();
+                // Blocks of one table hold similar entry counts: size the next one alike.
+                let next_cap = cur_entries.len() + 2;
                 data_blocks.push(DataBlock {
                     entries: cur_entries,
                     min_key: b_min,
                     max_key: b_max,
                     used_bytes: cur_bytes,
                 });
-                cur_entries = Vec::new();
+                cur_entries = Vec::with_capacity(next_cap);
                 cur_bytes = DATA_BLOCK_HEADER_BYTES;
             }
             cur_bytes += eb;
@@ -143,11 +147,11 @@ impl Sstable {
 
         // Collect unique user keys in deterministic sorted order for filter construction.
         let mut entry_count = 0u32;
-        let mut key_refs: Vec<&[u8]> = Vec::new();
+        let mut key_refs: Vec<&[u8]> = Vec::with_capacity(total);
         for blk in &data_blocks {
             for e in &blk.entries {
                 entry_count += 1;
-                if key_refs.last().copied() != Some(e.key.as_slice()) {
+                if !key_refs.last().is_some_and(|k| bytes::eq(k, &e.key)) {
                     key_refs.push(e.key.as_slice());
                 }
             }
@@ -198,11 +202,11 @@ impl Sstable {
     }
 
     pub fn overlaps_key(&self, key: &[u8]) -> bool {
-        key >= self.min_key.as_slice() && key <= self.max_key.as_slice()
+        bytes::cmp(key, &self.min_key).is_ge() && bytes::cmp(key, &self.max_key).is_le()
     }
 
     pub fn overlaps_range(&self, min_k: &[u8], max_k: &[u8]) -> bool {
-        self.min_key.as_slice() <= max_k && self.max_key.as_slice() >= min_k
+        bytes::cmp(&self.min_key, max_k).is_le() && bytes::cmp(&self.max_key, min_k).is_ge()
     }
 
     /// Unique buffer-pool page ID encoding `(sst_id, kind_tag, block_idx)`.
@@ -220,7 +224,7 @@ impl Sstable {
         while lo < hi {
             steps += 1;
             let mid = lo + (hi - lo) / 2;
-            if self.fence_pointers[mid].min_key.as_slice() <= key {
+            if bytes::cmp(&self.fence_pointers[mid].min_key, key).is_le() {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -230,7 +234,7 @@ impl Sstable {
             return (None, steps.max(1));
         }
         let cand = lo - 1;
-        if key <= self.fence_pointers[cand].max_key.as_slice() {
+        if bytes::cmp(key, &self.fence_pointers[cand].max_key).is_le() {
             (Some(cand), steps.max(1))
         } else {
             (None, steps.max(1))
@@ -245,7 +249,7 @@ impl Sstable {
         while lo < hi {
             steps += 1;
             let mid = lo + (hi - lo) / 2;
-            if self.fence_pointers[mid].max_key.as_slice() < start_key {
+            if bytes::cmp(&self.fence_pointers[mid].max_key, start_key).is_lt() {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -260,6 +264,24 @@ impl Sstable {
 
     /// Export inspector summary, classifying entries against the live winning-version set.
     pub fn to_info(&self, winning_keys: &mut BTreeSet<Vec<u8>>) -> SstInfo {
+        self.info_with(|key| {
+            if winning_keys.contains(key) {
+                false
+            } else {
+                winning_keys.insert(key.to_vec())
+            }
+        })
+    }
+
+    /// Borrowed variant of [`Self::to_info`]: the winning-version set holds
+    /// `(bytes::prefix16(key), key)` pairs (same order as the keys, cheaper comparisons).
+    pub fn to_info_refs<'a>(&'a self, winning_keys: &mut BTreeSet<(u128, &'a [u8])>) -> SstInfo {
+        self.info_with(|key| winning_keys.insert((bytes::prefix16(key), key)))
+    }
+
+    /// Build the inspector summary; `first_seen(key)` must return `true` exactly when no newer
+    /// version of `key` has been classified yet (and record it).
+    fn info_with<'a>(&'a self, mut first_seen: impl FnMut(&'a [u8]) -> bool) -> SstInfo {
         let mut live_entries = 0u32;
         let mut obsolete_entries = 0u32;
         let mut tombstone_entries = 0u32;
@@ -270,7 +292,7 @@ impl Sstable {
         for blk in &self.data_blocks {
             for e in &blk.entries {
                 let sz = e.encoded_bytes() as u64;
-                let is_newest = winning_keys.insert(e.key.clone());
+                let is_newest = first_seen(e.key.as_slice());
                 if e.is_tombstone() {
                     tombstone_entries += 1;
                     tombstone_bytes += sz;

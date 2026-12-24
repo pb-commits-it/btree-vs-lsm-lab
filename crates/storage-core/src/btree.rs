@@ -5,11 +5,11 @@
 //! `+ dead_bytes(2) + right_sibling(4) + leftmost_child(4) + reserved(2) = 24 B`.
 
 use crate::buffer_pool::BufferPool;
+use crate::bytes;
 use crate::model::{
     BTreePageInfo, EngineKind, EngineResult, IoStats, LabConfig, ReadBucket, StorageEvent,
     UnderflowPolicy, PAGE_SIZE,
 };
-use std::collections::BTreeMap;
 
 /// Exact on-disk slotted page header size in bytes.
 pub const PAGE_HEADER_BYTES: usize = 24;
@@ -168,12 +168,55 @@ impl SlottedPage {
     }
 }
 
+/// Page directory indexed directly by the sequentially allocated page id.
+///
+/// Mirrors the subset of the `BTreeMap<u32, SlottedPage>` API the engine uses; iteration is
+/// in ascending page-id order, exactly like the ordered map.
+#[derive(Debug, Clone, Default)]
+struct PageTable {
+    slots: Vec<Option<SlottedPage>>,
+}
+
+impl PageTable {
+    fn get(&self, id: &u32) -> Option<&SlottedPage> {
+        self.slots.get(*id as usize).and_then(Option::as_ref)
+    }
+
+    fn get_mut(&mut self, id: &u32) -> Option<&mut SlottedPage> {
+        self.slots.get_mut(*id as usize).and_then(Option::as_mut)
+    }
+
+    fn insert(&mut self, id: u32, page: SlottedPage) -> Option<SlottedPage> {
+        let idx = id as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+        }
+        self.slots[idx].replace(page)
+    }
+
+    fn remove(&mut self, id: &u32) -> Option<SlottedPage> {
+        self.slots.get_mut(*id as usize).and_then(Option::take)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &SlottedPage> {
+        self.slots.iter().flatten()
+    }
+}
+
+impl core::ops::Index<&u32> for PageTable {
+    type Output = SlottedPage;
+
+    fn index(&self, id: &u32) -> &SlottedPage {
+        self.get(id).expect("page must exist")
+    }
+}
+
 /// Real 4,096-byte slotted-page B+Tree engine with bounded LRU buffer pool.
 #[derive(Debug, Clone)]
 pub struct SlottedBTreeEngine {
     root_id: u32,
     next_page_id: u32,
-    pages: BTreeMap<u32, SlottedPage>,
+    pages: PageTable,
     pool: BufferPool,
     stats: IoStats,
     fill_limit: usize,
@@ -188,7 +231,7 @@ pub struct SlottedBTreeEngine {
 
 impl SlottedBTreeEngine {
     pub fn new(cfg: &LabConfig, record_events: bool) -> Self {
-        let mut pages = BTreeMap::new();
+        let mut pages = PageTable::default();
         pages.insert(0, SlottedPage::new_leaf(0));
         let fill_limit =
             ((PAGE_SIZE * (cfg.fill_factor as usize)) / 100).clamp(PAGE_SIZE / 2, PAGE_SIZE);
@@ -261,7 +304,7 @@ impl SlottedBTreeEngine {
                     leftmost_child,
                     entries,
                 } => {
-                    let pos = entries.partition_point(|e| e.key.as_slice() <= key);
+                    let pos = entries.partition_point(|e| bytes::cmp(&e.key, key).is_le());
                     if pos == 0 {
                         *leftmost_child
                     } else {
@@ -270,6 +313,28 @@ impl SlottedBTreeEngine {
                 }
             };
             curr = next_child;
+        }
+    }
+
+    /// Descend root -> leaf like [`Self::descend`] without materialising the ancestor stack.
+    fn descend_leaf(&mut self, key: &[u8], bucket: ReadBucket) -> u32 {
+        let mut curr = self.root_id;
+        loop {
+            self.touch_read(curr, bucket);
+            match &self.pages[&curr].body {
+                PageBody::Leaf(_) => return curr,
+                PageBody::Internal {
+                    leftmost_child,
+                    entries,
+                } => {
+                    let pos = entries.partition_point(|e| bytes::cmp(&e.key, key).is_le());
+                    curr = if pos == 0 {
+                        *leftmost_child
+                    } else {
+                        entries[pos - 1].right_child
+                    };
+                }
+            }
         }
     }
 
@@ -288,7 +353,7 @@ impl SlottedBTreeEngine {
                 let PageBody::Leaf(ref mut entries) = leaf.body else {
                     unreachable!("descend always lands on leaf");
                 };
-                match entries.binary_search_by(|e| e.key.as_slice().cmp(key)) {
+                match entries.binary_search_by(|e| bytes::cmp(&e.key, key)) {
                     Ok(idx) => {
                         let old_bytes = entries[idx].cell_bytes();
                         let new_bytes = LEAF_CELL_OVERHEAD + key.len() + value.len();
@@ -455,7 +520,7 @@ impl SlottedBTreeEngine {
                     else {
                         unreachable!("ancestor must be internal");
                     };
-                    let pos = entries.partition_point(|e| e.key.as_slice() < sep_key.as_slice());
+                    let pos = entries.partition_point(|e| bytes::cmp(&e.key, &sep_key).is_lt());
                     entries.insert(
                         pos,
                         InternalEntry {
@@ -546,17 +611,21 @@ impl SlottedBTreeEngine {
         }
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+    /// Foreground point lookup returning a borrowed value.
+    pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
         self.stats.get_ops += 1;
-        let stack = self.descend(key, ReadBucket::Point);
-        let leaf_id = *stack.last().unwrap_or(&self.root_id);
+        let leaf_id = self.descend_leaf(key, ReadBucket::Point);
         let PageBody::Leaf(ref entries) = self.pages[&leaf_id].body else {
             unreachable!();
         };
         entries
-            .binary_search_by(|e| e.key.as_slice().cmp(key))
+            .binary_search_by(|e| bytes::cmp(&e.key, key))
             .ok()
-            .map(|idx| entries[idx].value.clone())
+            .map(|idx| entries[idx].value.as_slice())
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_ref(key).map(<[u8]>::to_vec)
     }
 
     pub fn delete(&mut self, op_idx: u32, key: &[u8]) {
@@ -572,7 +641,7 @@ impl SlottedBTreeEngine {
             let PageBody::Leaf(ref mut entries) = leaf.body else {
                 unreachable!();
             };
-            if let Ok(idx) = entries.binary_search_by(|e| e.key.as_slice().cmp(key)) {
+            if let Ok(idx) = entries.binary_search_by(|e| bytes::cmp(&e.key, key)) {
                 let removed_entry = entries.remove(idx);
                 leaf.dead_bytes += removed_entry.cell_bytes() + SLOT_BYTES;
                 (true, leaf.live_bytes())
@@ -688,41 +757,52 @@ impl SlottedBTreeEngine {
     }
 
     pub fn scan(&mut self, start_key: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::with_capacity(limit.min(256));
+        self.scan_visit(start_key, limit, |k, v| out.push((k.to_vec(), v.to_vec())));
+        out
+    }
+
+    /// `SCAN(start_key, limit)` that hands each emitted pair to `visit` (in key order) instead
+    /// of copying it; returns the number of pairs emitted. Charges exactly the same page reads
+    /// and counters as [`Self::scan`].
+    pub fn scan_visit<F: FnMut(&[u8], &[u8])>(
+        &mut self,
+        start_key: &[u8],
+        limit: usize,
+        mut visit: F,
+    ) -> usize {
         self.stats.scan_ops += 1;
         if limit == 0 {
-            return Vec::new();
+            return 0;
         }
-        let stack = self.descend(start_key, ReadBucket::Scan);
-        let mut curr_id = *stack.last().unwrap_or(&self.root_id);
-        let mut out = Vec::with_capacity(limit.min(256));
+        let mut curr_id = self.descend_leaf(start_key, ReadBucket::Scan);
+        let mut emitted = 0usize;
         let mut first = true;
 
-        while curr_id != NO_PAGE && out.len() < limit {
+        while curr_id != NO_PAGE && emitted < limit {
             if !first {
                 self.touch_read(curr_id, ReadBucket::Scan);
             }
             first = false;
-            let next_id = {
-                let page = &self.pages[&curr_id];
-                let PageBody::Leaf(ref entries) = page.body else {
-                    break;
-                };
-                let start_idx = if out.is_empty() {
-                    entries.partition_point(|e| e.key.as_slice() < start_key)
-                } else {
-                    0
-                };
-                for e in &entries[start_idx..] {
-                    out.push((e.key.clone(), e.value.clone()));
-                    if out.len() >= limit {
-                        break;
-                    }
-                }
-                page.right_sibling
+            let page = &self.pages[&curr_id];
+            let PageBody::Leaf(ref entries) = page.body else {
+                break;
             };
-            curr_id = next_id;
+            let start_idx = if emitted == 0 {
+                entries.partition_point(|e| bytes::cmp(&e.key, start_key).is_lt())
+            } else {
+                0
+            };
+            for e in &entries[start_idx..] {
+                visit(&e.key, &e.value);
+                emitted += 1;
+                if emitted >= limit {
+                    break;
+                }
+            }
+            curr_id = page.right_sibling;
         }
-        out
+        emitted
     }
 
     /// Full ordered key-value dump for end-of-trace oracle verification (does not charge stats).
@@ -835,6 +915,13 @@ impl SlottedBTreeEngine {
         let mut page_infos: Vec<BTreePageInfo> =
             self.pages.values().map(SlottedPage::to_info).collect();
         page_infos.sort_by_key(|p| (core::cmp::Reverse(p.level), p.page_id));
+        let mut res = self.snapshot_metrics();
+        res.btree_pages = page_infos;
+        res
+    }
+
+    /// [`Self::snapshot`] without the per-page inspector list (`btree_pages` is empty).
+    pub fn snapshot_metrics(&self) -> EngineResult {
         let stats = self.stats();
         EngineResult {
             engine: EngineKind::SlottedBtree,
@@ -848,7 +935,7 @@ impl SlottedBTreeEngine {
             saf: stats.saf(),
             filter_fpr: None,
             tree_height: self.tree_height(),
-            btree_pages: page_infos,
+            btree_pages: Vec::new(),
             sstables: Vec::new(),
             level_pages: self.level_pages(),
             stats,

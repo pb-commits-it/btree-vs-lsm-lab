@@ -5,7 +5,7 @@
 //! and exact serialized byte budgets.
 
 use crate::model::FilterKind;
-use crate::rng::{det_exp, hash128, hash64};
+use crate::rng::{det_exp, hash128, hash64_multi, HASH128_SECOND_SEED_XOR};
 
 /// Fixed serialized filter metadata header in bytes.
 pub const FILTER_HEADER_BYTES: usize = 16;
@@ -221,7 +221,16 @@ fn ribbon_row(
     r_bits: u8,
     seed: u64,
 ) -> (usize, u64, u16) {
-    let (h1, h2) = hash128(seed, key);
+    // Same values as `hash128(seed, key)` and `hash64(seed ^ 0x517C_C1B7_2722_0A95, key)`,
+    // computed in one pass over the key.
+    let [h1, h2, h_rhs] = hash64_multi(
+        [
+            seed,
+            seed ^ HASH128_SECOND_SEED_XOR,
+            seed ^ 0x517C_C1B7_2722_0A95,
+        ],
+        key,
+    );
     let num_starts = (num_rows - width + 1) as i64;
     let s_pad = (width / 4) as i64;
     let range = (num_starts + 2 * s_pad).max(1) as u64;
@@ -236,7 +245,7 @@ fn ribbon_row(
     let coeff = (h2 & width_mask) | 1u64;
 
     let r_mask: u16 = ((1u32 << r_bits) - 1) as u16;
-    let rhs = (hash64(seed ^ 0x517C_C1B7_2722_0A95, key) as u16) & r_mask;
+    let rhs = (h_rhs as u16) & r_mask;
     (start, coeff, rhs)
 }
 

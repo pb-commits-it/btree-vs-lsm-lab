@@ -7,14 +7,35 @@ use crate::rng::{SplitMix64, ZipfianSampler};
 pub fn format_key(prefix: u8, id: u32, key_bytes: usize) -> Vec<u8> {
     let mut out = vec![b'0'; key_bytes];
     out[0] = prefix;
-    let digits = format!("{id:015}");
-    let d_bytes = digits.as_bytes();
+    // Same bytes as `format!("{id:015}")` (a `u32` never exceeds 10 digits), without the
+    // formatting machinery.
+    let mut digits = [b'0'; 15];
+    let mut rest = id;
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let d_bytes = &digits[..];
     let copy_len = d_bytes.len().min(key_bytes.saturating_sub(1));
     let dst_start = key_bytes - copy_len;
     let src_start = d_bytes.len() - copy_len;
     out[dst_start..].copy_from_slice(&d_bytes[src_start..]);
     out
 }
+
+/// `b'a' + (i % 26)` for every byte value `i` (table lookup instead of a per-byte division).
+const LOWERCASE_OF_BYTE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = b'a' + (i % 26) as u8;
+        i += 1;
+    }
+    table
+};
 
 fn make_value(rng: &mut SplitMix64, op_idx: u32, value_bytes: usize) -> Vec<u8> {
     let mut buf = vec![0u8; value_bytes];
@@ -23,10 +44,9 @@ fn make_value(rng: &mut SplitMix64, op_idx: u32, value_bytes: usize) -> Vec<u8> 
         s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = s;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let bytes = z.to_le_bytes();
-        for (i, slot) in chunk.iter_mut().enumerate() {
-            // Printable ASCII payload bytes for safe inspection.
-            *slot = b'a' + (bytes[i] % 26);
+        for (slot, byte) in chunk.iter_mut().zip(z.to_le_bytes()) {
+            // Printable ASCII payload bytes for safe inspection: `b'a' + byte % 26`.
+            *slot = LOWERCASE_OF_BYTE[byte as usize];
         }
     }
     buf
@@ -363,4 +383,45 @@ pub fn generate_workload(cfg: &LabConfig) -> Result<Vec<WorkloadOp>, LabError> {
     }
 
     Ok(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_key;
+
+    /// Reference layout: `prefix` followed by the zero-padded 15-digit id, right-aligned.
+    fn reference_key(prefix: u8, id: u32, key_bytes: usize) -> Vec<u8> {
+        let mut out = vec![b'0'; key_bytes];
+        out[0] = prefix;
+        let digits = format!("{id:015}");
+        let d_bytes = digits.as_bytes();
+        let copy_len = d_bytes.len().min(key_bytes.saturating_sub(1));
+        out[key_bytes - copy_len..].copy_from_slice(&d_bytes[d_bytes.len() - copy_len..]);
+        out
+    }
+
+    #[test]
+    fn format_key_matches_reference_layout() {
+        let ids = [
+            0,
+            1,
+            9,
+            10,
+            99,
+            4095,
+            8191,
+            65_535,
+            1_000_000,
+            999_999_999,
+            u32::MAX,
+        ];
+        for key_bytes in [8usize, 9, 12, 15, 16, 17, 24, 64] {
+            for &id in &ids {
+                assert_eq!(
+                    format_key(b'k', id, key_bytes),
+                    reference_key(b'k', id, key_bytes)
+                );
+            }
+        }
+    }
 }

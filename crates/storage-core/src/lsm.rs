@@ -7,17 +7,17 @@
 //! - Full-L0 Leveled compaction + cascading `while`-loop level checks
 //! - Size-Tiered compaction with mathematically safe per-key tombstone dropping
 //!   (never drops a tombstone if any older SSTable in `Tier k+1` or `Tier > k+1` overlaps its key)
-//! - Lazy k-way `BinaryHeap` merge iterator for `SCAN(start_key, limit)` counting `tombstones_scanned`
+//! - Lazy k-way cursor merge for `SCAN(start_key, limit)` counting `tombstones_scanned`
 
 use crate::buffer_pool::BufferPool;
+use crate::bytes;
 use crate::model::{
     EngineKind, EngineResult, FilterKind, IoStats, LabConfig, ReadBucket, SstInfo, StorageEvent,
     PAGE_SIZE,
 };
-use crate::sstable::{InternalEntry, Sstable, DATA_BLOCK_HEADER_BYTES};
+use crate::sstable::{DataBlock, InternalEntry, Sstable, DATA_BLOCK_HEADER_BYTES};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Compaction layout strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,47 +32,243 @@ struct MemValue {
     value: Option<Vec<u8>>,
 }
 
-/// Cursor entry inside the lazy k-way merge heap for `SCAN`.
+/// Ordered MemTable keyed by the big-endian 16-byte key prefix (cheap integer comparisons)
+/// with a small key-sorted bucket per prefix for keys that share it.
+///
+/// Prefix order is a coarsening of byte-lexicographic key order, so iterating buckets in
+/// prefix order and each bucket in key order visits keys in exact lexicographic order.
+#[derive(Debug, Clone, Default)]
+struct MemTable {
+    buckets: BTreeMap<u128, Vec<(Vec<u8>, MemValue)>>,
+    len: usize,
+}
+
+impl MemTable {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&MemValue> {
+        self.buckets
+            .get(&key_prefix(key))?
+            .iter()
+            .find(|(k, _)| bytes::eq(k, key))
+            .map(|(_, mv)| mv)
+    }
+
+    /// Insert or overwrite `key`; returns the previous value length (`0` for a tombstone) if
+    /// the key was already present.
+    fn upsert(&mut self, key: &[u8], seq: u64, value: Option<Vec<u8>>) -> Option<usize> {
+        let bucket = self.buckets.entry(key_prefix(key)).or_default();
+        let pos = bucket.partition_point(|(k, _)| bytes::cmp(k, key).is_lt());
+        if let Some((k, prev)) = bucket.get_mut(pos) {
+            if bytes::eq(k, key) {
+                let old_len = prev.value.as_ref().map_or(0, Vec::len);
+                prev.seq = seq;
+                prev.value = value;
+                return Some(old_len);
+            }
+        }
+        bucket.insert(pos, (key.to_vec(), MemValue { seq, value }));
+        self.len += 1;
+        None
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &MemValue)> {
+        self.buckets
+            .values()
+            .flat_map(|b| b.iter().map(|(k, mv)| (k.as_slice(), mv)))
+    }
+
+    /// Cursor over the entries with key `>= start`, in key order.
+    fn cursor_from<'a>(&'a self, start: &[u8]) -> MemCursor<'a> {
+        let mut buckets = self.buckets.range(key_prefix(start)..);
+        let (bucket, idx) = match buckets.next() {
+            // Only the bucket sharing `start`'s prefix can hold keys below `start`.
+            Some((_, b)) => (
+                b.as_slice(),
+                b.partition_point(|(k, _)| bytes::cmp(k, start).is_lt()),
+            ),
+            None => (&[][..], 0),
+        };
+        MemCursor {
+            buckets,
+            bucket,
+            idx,
+        }
+    }
+
+    /// Drain every entry in key order.
+    fn take_sorted(&mut self) -> impl Iterator<Item = (Vec<u8>, MemValue)> {
+        self.len = 0;
+        core::mem::take(&mut self.buckets).into_values().flatten()
+    }
+}
+
+/// Borrowed `(key, seq, value)` view of one stored version (`None` value = tombstone).
+type VersionRef<'a> = (&'a [u8], u64, Option<&'a [u8]>);
+
+/// Forward cursor over a [`MemTable`] in key order.
+struct MemCursor<'a> {
+    buckets: std::collections::btree_map::Range<'a, u128, Vec<(Vec<u8>, MemValue)>>,
+    bucket: &'a [(Vec<u8>, MemValue)],
+    idx: usize,
+}
+
+impl<'a> MemCursor<'a> {
+    fn next_entry(&mut self) -> Option<(&'a [u8], &'a MemValue)> {
+        loop {
+            if let Some((k, mv)) = self.bucket.get(self.idx) {
+                self.idx += 1;
+                return Some((k.as_slice(), mv));
+            }
+            self.bucket = self.buckets.next()?.1.as_slice();
+            self.idx = 0;
+        }
+    }
+}
+
+/// Head entry of one cursor in the lazy k-way merge for `SCAN`.
 ///
 /// Borrows key/value bytes from the MemTable and SSTables (which are immutable during a scan),
-/// so shadowed versions and tombstones are never copied; only emitted results are cloned.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct ScanHeapItem<'a> {
+/// so shadowed versions and tombstones are never copied.
+#[derive(Debug, Clone, Copy)]
+struct ScanItem<'a> {
+    /// First 16 key bytes (zero-padded) as two little-endian words: equal words mean equal
+    /// bytes, and the lowest differing byte of unequal words is the first differing key byte.
+    head: [u64; 2],
     key: &'a [u8],
     seq: u64,
     value: Option<&'a [u8]>,
     source_idx: usize,
 }
 
-impl Ord for ScanHeapItem<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Max-heap: smaller key pops first; on equal key, higher seq pops first.
-        other
-            .key
-            .cmp(self.key)
-            .then_with(|| self.seq.cmp(&other.seq))
-            .then_with(|| other.source_idx.cmp(&self.source_idx))
+impl<'a> ScanItem<'a> {
+    #[inline(always)]
+    fn new(key: &'a [u8], seq: u64, value: Option<&'a [u8]>, source_idx: usize) -> Self {
+        Self {
+            head: bytes::head_words(key),
+            key,
+            seq,
+            value,
+            source_idx,
+        }
+    }
+
+    /// Byte-lexicographic key order (identical to `<[u8] as Ord>::cmp` on the keys).
+    #[inline(always)]
+    fn key_order(&self, other: &Self) -> Ordering {
+        for (x, y) in self.head.iter().zip(&other.head) {
+            if x != y {
+                let shift = (x ^ y).trailing_zeros() & !7;
+                return ((x >> shift) & 0xff).cmp(&((y >> shift) & 0xff));
+            }
+        }
+        if self.key.len() <= 16 && other.key.len() <= 16 {
+            // Equal zero-padded heads: the shorter key is a prefix of the longer one.
+            self.key.len().cmp(&other.key.len())
+        } else {
+            bytes::cmp(self.key, other.key)
+        }
+    }
+
+    /// Merge order: smaller key first; on equal key the higher seq (newer version) first;
+    /// then the lower source index. This is a strict total order over the cursor heads.
+    #[inline(always)]
+    fn precedes(&self, other: &Self) -> bool {
+        match self.key_order(other) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => (self.seq, other.source_idx) > (other.seq, self.source_idx),
+        }
     }
 }
 
-impl PartialOrd for ScanHeapItem<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+/// Big-endian, zero-padded 16-byte key prefix (see [`bytes::prefix16`]).
+fn key_prefix(key: &[u8]) -> u128 {
+    bytes::prefix16(key)
 }
 
-#[derive(Debug, Clone)]
-enum ScanSource {
-    /// MemTable cursor: the next entry is the first key strictly after the popped one.
+/// Location of the newest version of a key found by a point lookup.
+enum PointHit {
+    Absent,
     MemTable,
     Sst {
         level: usize,
         sst_pos: usize,
         block_idx: usize,
         entry_idx: usize,
-        /// When true (Leveled L1..Ln), lazily concatenate into `sst_pos + 1` on exhaustion.
-        advance_level_run: bool,
     },
+}
+
+/// Cursor over one SSTable (or, for Leveled L1..Ln, one concatenated sorted run of SSTables)
+/// inside a `SCAN`. Holds slices of the run/blocks so advancing is plain slice indexing.
+struct SstCursor<'a> {
+    run: &'a [Sstable],
+    sst_pos: usize,
+    blocks: &'a [DataBlock],
+    block_idx: usize,
+    entries: &'a [InternalEntry],
+    /// Index of the next entry to hand out from `entries`.
+    entry_idx: usize,
+    /// When true (Leveled L1..Ln), lazily concatenate into `sst_pos + 1` on exhaustion.
+    advance_level_run: bool,
+}
+
+impl<'a> SstCursor<'a> {
+    /// Next entry in key order, charging the block (and index) page reads a real iterator
+    /// would issue when it crosses into a new data block or SSTable.
+    #[inline(always)]
+    fn advance(&mut self, pool: &mut BufferPool, stats: &mut IoStats) -> Option<&'a InternalEntry> {
+        if let Some(e) = self.entries.get(self.entry_idx) {
+            self.entry_idx += 1;
+            return Some(e);
+        }
+        let sst = &self.run[self.sst_pos];
+        if self.block_idx + 1 < self.blocks.len() {
+            self.block_idx += 1;
+            pool.read_page(
+                sst.block_page_id(0, self.block_idx as u32),
+                ReadBucket::Scan,
+                stats,
+            );
+        } else if self.advance_level_run && self.sst_pos + 1 < self.run.len() {
+            self.sst_pos += 1;
+            let next_sst = &self.run[self.sst_pos];
+            if next_sst.index_pages > 0 {
+                pool.read_page(next_sst.block_page_id(1, 0), ReadBucket::Scan, stats);
+            }
+            pool.read_page(next_sst.block_page_id(0, 0), ReadBucket::Scan, stats);
+            self.blocks = &next_sst.data_blocks;
+            self.block_idx = 0;
+        } else {
+            return None;
+        }
+        self.entries = &self.blocks[self.block_idx].entries;
+        self.entry_idx = 1;
+        self.entries.first()
+    }
+}
+
+/// Restore the min-heap property (in merge order) below `pos` for `heap[..len]`.
+#[inline(always)]
+fn sift_down(heap: &mut [usize], len: usize, mut pos: usize, heads: &[ScanItem<'_>]) {
+    loop {
+        let left = 2 * pos + 1;
+        if left >= len {
+            return;
+        }
+        let mut child = left;
+        if left + 1 < len && heads[heap[left + 1]].precedes(&heads[heap[left]]) {
+            child = left + 1;
+        }
+        if heads[heap[child]].precedes(&heads[heap[pos]]) {
+            heap.swap(child, pos);
+            pos = child;
+        } else {
+            return;
+        }
+    }
 }
 
 /// Unified page-accurate LSM-Tree supporting both Leveled and Size-Tiered compaction.
@@ -81,7 +277,7 @@ pub struct LsmEngine {
     strategy: CompactionStrategy,
     seq: u64,
     next_sst_id: u32,
-    memtable: BTreeMap<Vec<u8>, MemValue>,
+    memtable: MemTable,
     memtable_bytes: usize,
     memtable_limit_bytes: usize,
     levels: Vec<Vec<Sstable>>,
@@ -105,7 +301,7 @@ impl LsmEngine {
             strategy,
             seq: 0,
             next_sst_id: 1,
-            memtable: BTreeMap::new(),
+            memtable: MemTable::default(),
             memtable_bytes: 0,
             memtable_limit_bytes: (cfg.memtable_pages as usize) * PAGE_SIZE,
             levels: vec![Vec::new(); 2],
@@ -145,15 +341,10 @@ impl LsmEngine {
     }
 
     fn invalidate_sst_blocks(&mut self, sst: &Sstable) {
-        for blk_idx in 0..sst.data_pages() {
-            self.pool.invalidate(sst.block_page_id(0, blk_idx));
-        }
-        for idx_p in 0..sst.index_pages {
-            self.pool.invalidate(sst.block_page_id(1, idx_p));
-        }
-        for flt_p in 0..sst.filter_pages {
-            self.pool.invalidate(sst.block_page_id(2, flt_p));
-        }
+        // Every page this SSTable can have cached (data blocks `0..data_pages`, index and
+        // filter pages) shares its id prefix, so drop the whole `sst_id` page-id range.
+        self.pool
+            .invalidate_range(sst.block_page_id(0, 0), sst.block_page_id(0, 0) + (1 << 24));
     }
 
     pub fn put(&mut self, op_idx: u32, key: &[u8], value: &[u8]) {
@@ -173,25 +364,20 @@ impl LsmEngine {
     fn insert_memtable(&mut self, op_idx: u32, key: &[u8], value: Option<Vec<u8>>) {
         self.seq += 1;
         let new_bytes = 13 + key.len() + value.as_ref().map_or(0, Vec::len);
-        if let Some(prev) = self.memtable.get_mut(key) {
-            let old_bytes = 13 + key.len() + prev.value.as_ref().map_or(0, Vec::len);
-            self.memtable_bytes = self.memtable_bytes.saturating_sub(old_bytes) + new_bytes;
-            prev.seq = self.seq;
-            prev.value = value;
-        } else {
-            self.memtable_bytes += new_bytes;
-            self.memtable.insert(
-                key.to_vec(),
-                MemValue {
-                    seq: self.seq,
-                    value,
-                },
-            );
+        match self.memtable.upsert(key, self.seq, value) {
+            Some(old_value_len) => {
+                let old_bytes = 13 + key.len() + old_value_len;
+                self.memtable_bytes = self.memtable_bytes.saturating_sub(old_bytes) + new_bytes;
+            }
+            None => self.memtable_bytes += new_bytes,
         }
         if self.memtable_bytes >= self.memtable_limit_bytes {
+            // Flushing (and any compaction) refreshes the full space accounting.
             self.flush_memtable(op_idx);
+        } else {
+            // Without a flush the on-disk levels are unchanged: only the MemTable size moved.
+            self.stats.memtable_bytes = self.memtable_bytes as u64;
         }
-        self.refresh_space_accounting();
     }
 
     /// Flush non-empty MemTable into L0/Tier-0 SSTable and trigger cascading compaction if needed.
@@ -199,8 +385,9 @@ impl LsmEngine {
         if self.memtable.is_empty() {
             return;
         }
-        let entries: Vec<InternalEntry> = core::mem::take(&mut self.memtable)
-            .into_iter()
+        let entries: Vec<InternalEntry> = self
+            .memtable
+            .take_sorted()
             .map(|(key, mv)| InternalEntry {
                 key,
                 seq: mv.seq,
@@ -336,7 +523,7 @@ impl LsmEngine {
         all_inputs.extend(l1_overlap);
         let outputs = self.merge_and_split_leveled(op_idx, 0, 1, all_inputs);
         l1_keep.extend(outputs);
-        l1_keep.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        l1_keep.sort_by(|a, b| bytes::cmp(&a.min_key, &b.min_key));
         self.levels[1] = l1_keep;
     }
 
@@ -379,7 +566,7 @@ impl LsmEngine {
         all_inputs.extend(dst_overlap);
         let outputs = self.merge_and_split_leveled(op_idx, src_lvl, dst_lvl, all_inputs);
         dst_keep.extend(outputs);
-        dst_keep.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        dst_keep.sort_by(|a, b| bytes::cmp(&a.min_key, &b.min_key));
         self.levels[dst_lvl] = dst_keep;
     }
 
@@ -403,7 +590,8 @@ impl LsmEngine {
     ) -> Vec<Sstable> {
         let input_count = inputs.len() as u32;
         let mut pages_read = 0u32;
-        let mut raw_entries: Vec<InternalEntry> = Vec::new();
+        let total_entries: usize = inputs.iter().map(|s| s.entry_count as usize).sum();
+        let mut raw_entries: Vec<InternalEntry> = Vec::with_capacity(total_entries);
         for sst in inputs {
             pages_read += sst.total_pages();
             self.invalidate_sst_blocks(&sst);
@@ -416,10 +604,10 @@ impl LsmEngine {
         let keys_in = raw_entries.len() as u32;
 
         // Sort by (key ASC, seq DESC) and keep only the newest version of each key.
-        raw_entries.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| b.seq.cmp(&a.seq)));
+        raw_entries.sort_by(|a, b| bytes::cmp(&a.key, &b.key).then_with(|| b.seq.cmp(&a.seq)));
 
         // Keep only the first (newest) version of each key.
-        raw_entries.dedup_by(|later, first| later.key == first.key);
+        raw_entries.dedup_by(|later, first| bytes::eq(&later.key, &first.key));
         let mut merged: Vec<InternalEntry> = Vec::with_capacity(raw_entries.len());
         let mut tombstones_dropped = 0u32;
         for entry in raw_entries {
@@ -547,7 +735,8 @@ impl LsmEngine {
         let input_count = inputs.len() as u32;
         let oldest_input_seq = inputs.iter().map(|s| s.min_seq).min().unwrap_or(0);
         let mut pages_read = 0u32;
-        let mut raw_entries: Vec<InternalEntry> = Vec::new();
+        let total_entries: usize = inputs.iter().map(|s| s.entry_count as usize).sum();
+        let mut raw_entries: Vec<InternalEntry> = Vec::with_capacity(total_entries);
         for sst in inputs {
             pages_read += sst.total_pages();
             self.invalidate_sst_blocks(&sst);
@@ -558,10 +747,10 @@ impl LsmEngine {
         self.stats.compaction_pages_read += pages_read as u64;
         let keys_in = raw_entries.len() as u32;
 
-        raw_entries.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| b.seq.cmp(&a.seq)));
+        raw_entries.sort_by(|a, b| bytes::cmp(&a.key, &b.key).then_with(|| b.seq.cmp(&a.seq)));
 
         // Keep only the first (newest) version of each key.
-        raw_entries.dedup_by(|later, first| later.key == first.key);
+        raw_entries.dedup_by(|later, first| bytes::eq(&later.key, &first.key));
         let mut merged: Vec<InternalEntry> = Vec::with_capacity(raw_entries.len());
         let mut tombstones_dropped = 0u32;
         for entry in raw_entries {
@@ -628,13 +817,8 @@ impl LsmEngine {
     }
 
     /// Probe one candidate SSTable during a foreground `GET`.
-    /// Returns `Some(value_opt)` if key (value or tombstone) was found, or `None` to keep searching.
-    fn probe_sst_point(
-        &mut self,
-        level: usize,
-        sst_pos: usize,
-        key: &[u8],
-    ) -> Option<Option<Vec<u8>>> {
+    /// Returns `Some(hit)` if the key (value or tombstone) was found, or `None` to keep searching.
+    fn probe_sst_point(&mut self, level: usize, sst_pos: usize, key: &[u8]) -> Option<PointHit> {
         let (filter_active, filter_hit, filter_pages, filter_pid) = {
             let sst = &self.levels[level][sst_pos];
             if !sst.overlaps_key(key) {
@@ -688,8 +872,13 @@ impl LsmEngine {
             .read_page(data_pid, ReadBucket::Point, &mut self.stats);
 
         let entries = &self.levels[level][sst_pos].data_blocks[blk_idx].entries;
-        match entries.binary_search_by(|e| e.key.as_slice().cmp(key)) {
-            Ok(idx) => Some(entries[idx].value.clone()),
+        match entries.binary_search_by(|e| bytes::cmp(&e.key, key)) {
+            Ok(idx) => Some(PointHit::Sst {
+                level,
+                sst_pos,
+                block_idx: blk_idx,
+                entry_idx: idx,
+            }),
             Err(_) => {
                 if filter_active {
                     self.stats.filter_false_positives += 1;
@@ -703,50 +892,88 @@ impl LsmEngine {
         }
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+    /// Charge a foreground point lookup and locate the newest version of `key`.
+    fn locate_point(&mut self, key: &[u8]) -> PointHit {
         self.stats.get_ops += 1;
-        if let Some(mv) = self.memtable.get(key) {
-            return mv.value.clone();
+        if self.memtable.get(key).is_some() {
+            return PointHit::MemTable;
         }
 
         match self.strategy {
             CompactionStrategy::Leveled => {
                 // L0: newest-to-oldest (overlapping).
                 for idx in (0..self.levels[0].len()).rev() {
-                    if let Some(res) = self.probe_sst_point(0, idx, key) {
-                        return res;
+                    if let Some(hit) = self.probe_sst_point(0, idx, key) {
+                        return hit;
                     }
                 }
                 // L1..Ln: non-overlapping sorted by min_key -> binary search at most 1 SSTable per level.
                 for lvl in 1..self.levels.len() {
-                    let pos = self.levels[lvl].partition_point(|s| s.min_key.as_slice() <= key);
+                    let pos =
+                        self.levels[lvl].partition_point(|s| bytes::cmp(&s.min_key, key).is_le());
                     if pos > 0 {
                         let cand = pos - 1;
-                        if let Some(res) = self.probe_sst_point(lvl, cand, key) {
-                            return res;
+                        if let Some(hit) = self.probe_sst_point(lvl, cand, key) {
+                            return hit;
                         }
                     }
                 }
-                None
+                PointHit::Absent
             }
             CompactionStrategy::SizeTiered => {
                 // Tier 0..max_tier; within each tier newest-to-oldest (max_seq DESC).
                 for tier in 0..self.levels.len() {
                     for idx in (0..self.levels[tier].len()).rev() {
-                        if let Some(res) = self.probe_sst_point(tier, idx, key) {
-                            return res;
+                        if let Some(hit) = self.probe_sst_point(tier, idx, key) {
+                            return hit;
                         }
                     }
                 }
-                None
+                PointHit::Absent
             }
         }
     }
 
+    /// Foreground point lookup returning a borrowed value (`None` if absent or deleted).
+    pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
+        match self.locate_point(key) {
+            PointHit::Absent => None,
+            PointHit::MemTable => self.memtable.get(key).and_then(|mv| mv.value.as_deref()),
+            PointHit::Sst {
+                level,
+                sst_pos,
+                block_idx,
+                entry_idx,
+            } => self.levels[level][sst_pos].data_blocks[block_idx].entries[entry_idx]
+                .value
+                .as_deref(),
+        }
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_ref(key).map(<[u8]>::to_vec)
+    }
+
     pub fn scan(&mut self, start_key: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut results = Vec::with_capacity(limit.min(256));
+        self.scan_visit(start_key, limit, |k, v| {
+            results.push((k.to_vec(), v.to_vec()))
+        });
+        results
+    }
+
+    /// `SCAN(start_key, limit)` that hands each emitted live pair to `visit` (in key order)
+    /// instead of copying it; returns the number of pairs emitted. Charges exactly the same
+    /// page reads and counters as [`Self::scan`].
+    pub fn scan_visit<F: FnMut(&[u8], &[u8])>(
+        &mut self,
+        start_key: &[u8],
+        limit: usize,
+        mut visit: F,
+    ) -> usize {
         self.stats.scan_ops += 1;
         if limit == 0 {
-            return Vec::new();
+            return 0;
         }
 
         let leveled = self.strategy == CompactionStrategy::Leveled;
@@ -755,37 +982,29 @@ impl LsmEngine {
         let pool = &mut self.pool;
         let stats = &mut self.stats;
 
-        fn entry_item(e: &InternalEntry, source_idx: usize) -> ScanHeapItem<'_> {
-            ScanHeapItem {
-                key: e.key.as_slice(),
-                seq: e.seq,
-                value: e.value.as_deref(),
-                source_idx,
-            }
+        #[inline(always)]
+        fn entry_item(e: &InternalEntry, source_idx: usize) -> ScanItem<'_> {
+            ScanItem::new(&e.key, e.seq, e.value.as_deref(), source_idx)
         }
         fn mem_item<'a>(
-            kv: Option<(&'a Vec<u8>, &'a MemValue)>,
+            kv: Option<(&'a [u8], &'a MemValue)>,
             source_idx: usize,
-        ) -> Option<ScanHeapItem<'a>> {
-            kv.map(|(k, mv)| ScanHeapItem {
-                key: k.as_slice(),
-                seq: mv.seq,
-                value: mv.value.as_deref(),
-                source_idx,
-            })
+        ) -> Option<ScanItem<'a>> {
+            kv.map(|(k, mv)| ScanItem::new(k, mv.seq, mv.value.as_deref(), source_idx))
         }
 
-        let mut sources: Vec<ScanSource> = Vec::new();
-        let mut heap: BinaryHeap<ScanHeapItem<'_>> = BinaryHeap::new();
+        // Cursor 0 is the MemTable (when it has a candidate); cursor `i > 0` (or every cursor
+        // when the MemTable has none) is `ssts[i - mem_offset]`; `heads[i]` is the cursor's
+        // current, not yet merged entry.
+        let mut ssts: Vec<SstCursor<'_>> = Vec::new();
+        let mut heads: Vec<ScanItem<'_>> = Vec::new();
 
-        // 1. MemTable cursor starting at `start_key`.
-        let first_mem = memtable
-            .range::<[u8], _>((Bound::Included(start_key), Bound::Unbounded))
-            .next();
-        if let Some(item) = mem_item(first_mem, sources.len()) {
-            sources.push(ScanSource::MemTable);
-            heap.push(item);
+        // 1. MemTable cursor starting at `start_key` (a single ordered range iterator).
+        let mut mem_iter = memtable.cursor_from(start_key);
+        if let Some(item) = mem_item(mem_iter.next_entry(), 0) {
+            heads.push(item);
         }
+        let mem_offset = heads.len();
 
         // 2. Open SSTable scan cursors:
         //    - Leveled L1..Ln are non-overlapping sorted runs -> open ONE concatenating iterator
@@ -794,20 +1013,16 @@ impl LsmEngine {
         //      whose max_key >= start_key.
         for (lvl, run) in levels.iter().enumerate() {
             let concat = leveled && lvl >= 1;
-            let candidates: Vec<usize> = if concat {
-                let first_sst = run.partition_point(|s| s.max_key.as_slice() < start_key);
-                if first_sst < run.len() {
-                    vec![first_sst]
-                } else {
-                    Vec::new()
-                }
+            let (lo, hi) = if concat {
+                let first_sst = run.partition_point(|s| bytes::cmp(&s.max_key, start_key).is_lt());
+                (first_sst, run.len().min(first_sst + 1))
             } else {
-                (0..run.len())
-                    .filter(|&i| run[i].max_key.as_slice() >= start_key)
-                    .collect()
+                (0, run.len())
             };
-            for sst_pos in candidates {
-                let sst = &run[sst_pos];
+            for (sst_pos, sst) in run.iter().enumerate().take(hi).skip(lo) {
+                if !concat && bytes::cmp(&sst.max_key, start_key).is_lt() {
+                    continue;
+                }
                 let (blk_opt, steps) = sst.find_first_block_ge(start_key);
                 if sst.index_pages > 0 {
                     pool.read_page(sst.block_page_id(1, 0), ReadBucket::Scan, stats);
@@ -821,87 +1036,68 @@ impl LsmEngine {
                     ReadBucket::Scan,
                     stats,
                 );
-                let blk_entries = &sst.data_blocks[blk_idx].entries;
-                let entry_idx = blk_entries.partition_point(|e| e.key.as_slice() < start_key);
-                if entry_idx < blk_entries.len() {
-                    let src_idx = sources.len();
-                    sources.push(ScanSource::Sst {
-                        level: lvl,
+                let blk_entries = sst.data_blocks[blk_idx].entries.as_slice();
+                let entry_idx =
+                    blk_entries.partition_point(|e| bytes::cmp(&e.key, start_key).is_lt());
+                if let Some(first) = blk_entries.get(entry_idx) {
+                    heads.push(entry_item(first, heads.len()));
+                    ssts.push(SstCursor {
+                        run,
                         sst_pos,
+                        blocks: &sst.data_blocks,
                         block_idx: blk_idx,
+                        entries: blk_entries,
                         entry_idx: entry_idx + 1,
                         advance_level_run: concat,
                     });
-                    heap.push(entry_item(&blk_entries[entry_idx], src_idx));
                 }
             }
         }
 
-        let mut results = Vec::with_capacity(limit.min(256));
-        let mut last_key: Option<&[u8]> = None;
+        let heads = heads.as_mut_slice();
+        let ssts = ssts.as_mut_slice();
+        let mut emitted = 0usize;
+        let mut last: Option<ScanItem<'_>> = None;
 
-        while let Some(item) = heap.pop() {
-            // Advance this source lazily before inspecting the popped entry.
-            let next_item = match &mut sources[item.source_idx] {
-                ScanSource::MemTable => mem_item(
-                    memtable
-                        .range::<[u8], _>((Bound::Excluded(item.key), Bound::Unbounded))
-                        .next(),
-                    item.source_idx,
-                ),
-                ScanSource::Sst {
-                    level,
-                    sst_pos,
-                    block_idx,
-                    entry_idx,
-                    advance_level_run,
-                } => {
-                    let run = &levels[*level];
-                    let sst = &run[*sst_pos];
-                    if *entry_idx < sst.data_blocks[*block_idx].entries.len() {
-                        let e = &sst.data_blocks[*block_idx].entries[*entry_idx];
-                        *entry_idx += 1;
-                        Some(entry_item(e, item.source_idx))
-                    } else if *block_idx + 1 < sst.data_blocks.len() {
-                        *block_idx += 1;
-                        *entry_idx = 1;
-                        let pid = sst.block_page_id(0, *block_idx as u32);
-                        pool.read_page(pid, ReadBucket::Scan, stats);
-                        Some(entry_item(
-                            &sst.data_blocks[*block_idx].entries[0],
-                            item.source_idx,
-                        ))
-                    } else if *advance_level_run && *sst_pos + 1 < run.len() {
-                        *sst_pos += 1;
-                        *block_idx = 0;
-                        *entry_idx = 1;
-                        let next_sst = &run[*sst_pos];
-                        if next_sst.index_pages > 0 {
-                            pool.read_page(next_sst.block_page_id(1, 0), ReadBucket::Scan, stats);
-                        }
-                        pool.read_page(next_sst.block_page_id(0, 0), ReadBucket::Scan, stats);
-                        Some(entry_item(
-                            &next_sst.data_blocks[0].entries[0],
-                            item.source_idx,
-                        ))
-                    } else {
-                        None
-                    }
-                }
+        // Binary min-heap (in merge order) of the cursors that still have a head entry.
+        // `precedes` is a strict total order, so the selection sequence is fully determined.
+        let mut heap: Vec<usize> = (0..heads.len()).collect();
+        let heap_len = heap.len();
+        let heap = &mut heap[..];
+        let mut live = heap_len;
+        for i in (0..live / 2).rev() {
+            sift_down(heap, live, i, heads);
+        }
+        while live > 0 {
+            let winner = heap[0];
+            let item = heads[winner];
+            // Advance this source lazily before inspecting the selected entry.
+            let next_item = if item.source_idx < mem_offset {
+                mem_item(mem_iter.next_entry(), item.source_idx)
+            } else {
+                ssts[item.source_idx - mem_offset]
+                    .advance(pool, stats)
+                    .map(|e| entry_item(e, item.source_idx))
             };
-            if let Some(ni) = next_item {
-                heap.push(ni);
+            match next_item {
+                Some(next) => heads[winner] = next,
+                None => {
+                    live -= 1;
+                    heap[0] = heap[live];
+                }
             }
+            sift_down(heap, live, 0, heads);
 
-            if last_key == Some(item.key) {
+            if last.is_some_and(|prev| prev.key_order(&item) == Ordering::Equal) {
                 continue;
             }
-            last_key = Some(item.key);
+            last = Some(item);
 
             match item.value {
                 Some(val) => {
-                    results.push((item.key.to_vec(), val.to_vec()));
-                    if results.len() >= limit {
+                    visit(item.key, val);
+                    emitted += 1;
+                    if emitted >= limit {
                         break;
                     }
                 }
@@ -911,7 +1107,7 @@ impl LsmEngine {
             }
         }
 
-        results
+        emitted
     }
 
     /// Full ordered live dump for end-of-trace oracle verification (does not charge stats).
@@ -924,32 +1120,30 @@ impl LsmEngine {
 
     /// Borrowed variant of [`Self::dump_all_live`] (no key/value copies).
     pub fn dump_all_live_refs(&self) -> Vec<(&[u8], &[u8])> {
-        let mut merged: BTreeMap<&[u8], (u64, Option<&[u8]>)> = BTreeMap::new();
+        // Gather every version, order by (key ASC, seq DESC) and keep the newest per key.
+        let mut all: Vec<VersionRef<'_>> = Vec::new();
         for lvl in &self.levels {
             for sst in lvl {
                 for blk in &sst.data_blocks {
-                    for e in &blk.entries {
-                        let replace = merged
-                            .get(e.key.as_slice())
-                            .is_none_or(|(prev_seq, _)| e.seq > *prev_seq);
-                        if replace {
-                            merged.insert(e.key.as_slice(), (e.seq, e.value.as_deref()));
-                        }
-                    }
+                    all.extend(
+                        blk.entries
+                            .iter()
+                            .map(|e| (e.key.as_slice(), e.seq, e.value.as_deref())),
+                    );
                 }
             }
         }
-        for (k, mv) in &self.memtable {
-            let replace = merged
-                .get(k.as_slice())
-                .is_none_or(|(prev_seq, _)| mv.seq > *prev_seq);
-            if replace {
-                merged.insert(k.as_slice(), (mv.seq, mv.value.as_deref()));
-            }
-        }
-        merged
-            .into_iter()
-            .filter_map(|(k, (_, v))| v.map(|val| (k, val)))
+        all.extend(
+            self.memtable
+                .iter()
+                .map(|(k, mv)| (k, mv.seq, mv.value.as_deref())),
+        );
+        // Each SSTable / the MemTable contributes an already sorted run, which the stable
+        // run-adaptive merge sort exploits.
+        all.sort_by(|a, b| bytes::cmp(a.0, b.0).then_with(|| b.1.cmp(&a.1)));
+        all.dedup_by(|later, first| bytes::eq(later.0, first.0));
+        all.into_iter()
+            .filter_map(|(k, _, v)| v.map(|val| (k, val)))
             .collect()
     }
 
@@ -1004,15 +1198,26 @@ impl LsmEngine {
 
     pub fn snapshot(&self) -> EngineResult {
         // Walk newest-to-oldest SSTables to accurately classify live vs obsolete entries.
-        let mut winning_keys: BTreeSet<Vec<u8>> = self.memtable.keys().cloned().collect();
+        let mut winning_keys: BTreeSet<(u128, &[u8])> = self
+            .memtable
+            .iter()
+            .map(|(k, _)| (bytes::prefix16(k), k))
+            .collect();
         let mut sst_infos: Vec<SstInfo> = Vec::new();
         for lvl in &self.levels {
             for sst in lvl.iter().rev() {
-                sst_infos.push(sst.to_info(&mut winning_keys));
+                sst_infos.push(sst.to_info_refs(&mut winning_keys));
             }
         }
         // Sort cleanly by (level ASC, sst_id ASC) for UI display.
         sst_infos.sort_by_key(|s| (s.level, s.sst_id));
+        let mut res = self.snapshot_metrics();
+        res.sstables = sst_infos;
+        res
+    }
+
+    /// [`Self::snapshot`] without the per-SSTable inspector list (`sstables` is empty).
+    pub fn snapshot_metrics(&self) -> EngineResult {
         let kind = self.engine_kind();
         EngineResult {
             engine: kind,
@@ -1028,8 +1233,49 @@ impl LsmEngine {
             filter_fpr: self.stats.filter_fpr(),
             tree_height: self.levels.len() as u8,
             btree_pages: Vec::new(),
-            sstables: sst_infos,
+            sstables: Vec::new(),
             level_pages: self.level_pages(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_item_key_order_matches_slice_order() {
+        let keys: [&[u8]; 14] = [
+            b"",
+            b"\0",
+            b"a",
+            b"a\0",
+            b"ab",
+            b"abcdefgh",
+            b"abcdefgh\0",
+            b"abcdefgi",
+            b"k000000000000042",
+            b"k000000000000042\0",
+            b"k0000000000000420",
+            b"k000000000000043",
+            b"k0000000000000429999",
+            &[0xff; 20],
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                let x = ScanItem::new(a, 5, None, i);
+                let y = ScanItem::new(b, 5, None, j);
+                assert_eq!(x.key_order(&y), a.cmp(b), "{a:?} vs {b:?}");
+                assert_eq!(bytes::prefix16(a) < bytes::prefix16(b), {
+                    bytes::prefix16(a) != bytes::prefix16(b) && a < b
+                });
+            }
+        }
+        // Equal keys: newer seq first, then lower source index.
+        let newer = ScanItem::new(b"k1", 9, None, 3);
+        let older = ScanItem::new(b"k1", 4, None, 1);
+        assert!(newer.precedes(&older) && !older.precedes(&newer));
+        let left = ScanItem::new(b"k1", 4, None, 0);
+        assert!(left.precedes(&older) && !older.precedes(&left));
     }
 }

@@ -1,5 +1,8 @@
 use storage_core::sha256::sha256_hex;
-use storage_core::{canonical_run_digest, list_presets, preset_by_slug, run_three_engines};
+use storage_core::{
+    canonical_run_digest, list_presets, preset_by_slug, run_three_engines,
+    run_three_engines_canonical,
+};
 
 /// Canonical run digests pinned for all 6 presets. The same values must be printed by the
 /// native `lab_hash` binary and produced by the wasm32 module (`tools/test_wasm_headless.mjs`).
@@ -117,4 +120,19 @@ fn digest_is_deterministic_and_sensitive_to_config() {
         canonical_run_digest(&tampered).expect("digest"),
         a.digest_sha256
     );
+}
+
+#[test]
+fn canonical_run_json_matches_serde_and_pinned_digest() {
+    for (slug, golden) in GOLDEN {
+        let cfg = preset_by_slug(slug).expect("preset");
+        let (result, json) = run_three_engines_canonical(&cfg).expect("run");
+        assert_eq!(result.digest_sha256, golden, "{slug}");
+        assert_eq!(
+            json,
+            serde_json::to_vec(&result).expect("serialize"),
+            "{slug}: canonical JSON must equal the serde encoding"
+        );
+        assert_eq!(canonical_run_digest(&result).expect("digest"), golden);
+    }
 }
