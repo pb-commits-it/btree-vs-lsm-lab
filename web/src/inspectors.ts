@@ -4,7 +4,8 @@
 // heavy content (map, chart, table rows) in the DOM, so the page stays well under 1,500
 // elements whichever panel is open.
 
-import { LabCallError, type LabWasm } from "./wasm_bridge.js";
+import { LabCallError, errorBody } from "./lab_error.js";
+import type { Lab } from "./lab_api.js";
 import { PageMap, itemName, type MapItem } from "./heatmap_svg.js";
 import { drawFilterChart, pct } from "./filter_svg.js";
 import { int } from "./format.js";
@@ -24,7 +25,7 @@ export type TabName = "pages" | "filter" | "mixer" | "ledger";
 export const TABS: readonly TabName[] = ["pages", "filter", "mixer", "ledger"];
 
 export interface InspectorHost {
-  wasm(): LabWasm | null;
+  lab(): Lab | null;
   bundle(): RunBundle | null;
   /** Run all three engines and the sweep with this config; resolves false if it failed. */
   run(cfg: LabConfig): Promise<boolean>;
@@ -48,11 +49,7 @@ function h<K extends keyof HTMLElementTagNameMap>(parent: Element | null, tag: K
 
 const nextPaint = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
-function errorParts(e: unknown): { code: string; message: string } {
-  if (e instanceof LabCallError) return { code: e.code, message: e.message };
-  if (e instanceof Error) return { code: e.name || "ERROR", message: e.message };
-  return { code: "ERROR", message: String(e) };
-}
+const errorParts = (e: unknown) => errorBody(e);
 
 /** Base URL of this page without its query (works for http(s) and file:). */
 export function pageBase(): string {
@@ -159,6 +156,7 @@ export class Inspectors {
   private lastProbe: KeyProbeResult | null = null;
   private ledgerEng: "all" | EngineKey = "all";
   private ledgerPage = 0;
+  private probeSeq = 0;
   private fieldEls = new Map<string, { num: HTMLInputElement | HTMLSelectElement; range: HTMLInputElement | null; wrap: HTMLElement }>();
 
   constructor(private readonly host: InspectorHost) {
@@ -326,7 +324,7 @@ export class Inspectors {
     });
     $("fp-form").addEventListener("submit", (e) => {
       e.preventDefault();
-      this.probeOne();
+      void this.probeOne();
     });
   }
 
@@ -335,8 +333,8 @@ export class Inspectors {
   }
 
   private async renderFilter(b: RunBundle, force = false): Promise<void> {
-    const wasm = this.host.wasm();
-    if (!wasm) return;
+    const lab = this.host.lab();
+    if (!lab) return;
     const seed = b.config.seed >>> 0;
     const { n, q } = this.filterParams();
     const err = $("fl-err");
@@ -349,7 +347,7 @@ export class Inspectors {
       const rows: FilterProbeResult[] = [];
       try {
         for (let bpk = 4; bpk <= 16; bpk++) {
-          rows.push(wasm.probeFilter(n, q, bpk, seed));
+          rows.push(await lab.probeFilter(n, q, bpk, seed));
           if (bpk % 4 === 0) await nextPaint();
         }
         this.filterRows = rows;
@@ -407,20 +405,22 @@ export class Inspectors {
     return t;
   }
 
-  probeOne(): void {
-    const wasm = this.host.wasm();
+  async probeOne(): Promise<void> {
+    const lab = this.host.lab();
     const b = this.host.bundle();
-    if (!wasm || !b) return;
+    if (!lab || !b) return;
     const input = $("fp-key") as HTMLInputElement;
     const key = this.normKey(input.value);
     const bpk = Number(($("fp-bpk") as HTMLSelectElement).value);
     const { n, q } = this.filterParams();
     const out = $("fp-out");
-    out.textContent = "";
+    const mySeq = ++this.probeSeq;
     let r: KeyProbeResult;
     try {
-      r = wasm.probeKey(n, q, bpk, b.config.seed >>> 0, key);
+      r = await lab.probeKey(n, q, bpk, b.config.seed >>> 0, key);
     } catch (e) {
+      if (mySeq !== this.probeSeq) return;
+      out.textContent = "";
       const { code, message } = errorParts(e);
       const box = h(out, "p", "annot-err");
       h(box, "b", null, `${code} · `);
@@ -428,6 +428,9 @@ export class Inspectors {
       input.setAttribute("aria-invalid", "true");
       return;
     }
+    // A newer probe started while this one was waiting: show only the newest.
+    if (mySeq !== this.probeSeq) return;
+    out.textContent = "";
     input.removeAttribute("aria-invalid");
     if (key !== input.value) input.value = key;
     this.lastProbe = r;
@@ -470,7 +473,7 @@ export class Inspectors {
         btn.type = "button";
         btn.addEventListener("click", () => {
           ($("fp-key") as HTMLInputElement).value = k;
-          this.probeOne();
+          void this.probeOne();
         });
       }
     };
@@ -609,13 +612,13 @@ export class Inspectors {
   }
 
   async runMix(): Promise<void> {
-    const wasm = this.host.wasm();
+    const lab = this.host.lab();
     const b = this.host.bundle();
-    if (!wasm || !b) return;
+    if (!lab || !b) return;
     for (const f of FIELDS) this.clearFieldError(f.key);
     const cfg = this.readMix(b.config);
     try {
-      wasm.encodeUrl(cfg); // full Config::validate() in the module
+      await lab.encodeUrl(cfg); // full Config::validate() in the module
     } catch (e) {
       const parts = errorParts(e);
       // Find the fields that are rejected on their own, against the last valid config.
@@ -623,7 +626,7 @@ export class Inspectors {
       for (const f of FIELDS) {
         const one = { ...b.config, [f.key]: (cfg as unknown as Record<string, unknown>)[f.key] } as LabConfig;
         try {
-          wasm.encodeUrl(one);
+          await lab.encodeUrl(one);
         } catch {
           bad.push(f);
         }
@@ -649,9 +652,8 @@ export class Inspectors {
   }
 
   seedUrl(b: RunBundle): string {
-    const wasm = this.host.wasm();
-    if (!wasm) return "";
-    return `${pageBase()}?${wasm.encodeUrl(b.config)}`;
+    if (b.query === null) throw new LabCallError(b.queryError ?? { code: "ENCODE_FAILED", message: "this configuration has no seed URL" });
+    return `${pageBase()}?${b.query}`;
   }
 
   private async copySeed(): Promise<void> {
@@ -759,14 +761,8 @@ export class Inspectors {
 
   private exportJson(): void {
     const b = this.host.bundle();
-    const wasm = this.host.wasm();
-    if (!b || !wasm) return;
-    let query = "";
-    try {
-      query = wasm.encodeUrl(b.config);
-    } catch {
-      query = "";
-    }
+    if (!b) return;
+    const query = b.query ?? "";
     const doc = {
       format: "btree-vs-lsm-lab run",
       version: 1,

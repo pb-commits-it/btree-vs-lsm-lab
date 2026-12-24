@@ -7,13 +7,15 @@
 // control >= 44x44 px, < 1500 DOM elements, the 3 bundled font families loaded and axe-core
 // reports 0 violations. Across all states: 0 console errors, 0 CSP violations and no request
 // other than the page's own files. It also drives the keyboard, projection, log, RAF, preset,
-// URL, error, scrubber and phone-drawer behaviour.
+// URL, error, scrubber and phone-drawer behaviour. Over http the engines must run in the worker
+// (lab_worker.js, which carries the module; app.js must not); opened from disk (file://) the
+// page must fall back to lab_page.js on the page thread with the same run and no console errors.
 //
 // Usage: node tools/test_wasm_dom.mjs [web/dist] [screenshot-dir]
 //        (or set BVL_SHOT_DIR); screenshots are only written when a directory is given.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { launchChrome, startStaticServer } from "./cdp_helper.mjs";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -71,9 +73,10 @@ function nodeLab() {
 }
 const ref = nodeLab();
 
-const OWN_FILE = /^\/(|index\.html|styles\.css|theme\.js|app\.js|lab_worker\.js|favicon\.svg|fonts\/[a-z0-9-]+\.woff2)$/;
+const OWN_FILE = /^\/(|index\.html|styles\.css|theme\.js|app\.js|lab_worker\.js|lab_page\.js|favicon\.svg|fonts\/[a-z0-9-]+\.woff2)$/;
 
 const server = await startStaticServer(DIST);
+const DIST_FILE_URL = pathToFileURL(DIST).href;
 const chrome = await launchChrome();
 const { page, evaluate } = chrome;
 const consoleErrors = [];
@@ -91,6 +94,8 @@ page.on("Log.entryAdded", (p) => {
 page.on("Network.requestWillBeSent", (p) => {
   const u = p.request.url;
   if (u === "about:blank") return;
+  // The file:// check below opens web/dist straight from disk.
+  if (u.startsWith(`${DIST_FILE_URL}/`) && OWN_FILE.test(`/${u.slice(DIST_FILE_URL.length + 1).split(/[?#]/)[0]}`)) return;
   if (!u.startsWith(server.baseUrl)) {
     foreignRequests.push(u.slice(0, 120));
     return;
@@ -375,6 +380,18 @@ try {
       }
     }
   }
+
+  // Opened from disk (file://) no worker can start, so the page loads lab_page.js and runs the
+  // module on the page thread: same run, no console errors (checked with the others below).
+  await open(1440, 900, "light");
+  const httpRun = await evaluate(`({ compute: document.body.getAttribute("data-compute"), digest: document.body.getAttribute("data-digest"), pageScript: [...document.scripts].some((s) => /lab_page\\.js$/.test(s.src)) })`);
+  check(httpRun.compute === "worker" && !httpRun.pageScript, `over http the engines run in the worker and lab_page.js is not loaded (${JSON.stringify(httpRun)})`);
+  await page.send("Page.navigate", { url: `${DIST_FILE_URL}/index.html?theme=dark&still=1` });
+  await sleep(200);
+  await waitFor(`document.readyState === "complete" && ${READY}`, "file:// page: WASM run rendered");
+  const fileRun = await evaluate(`({ compute: document.body.getAttribute("data-compute"), digest: document.body.getAttribute("data-digest"), pageScript: [...document.scripts].some((s) => /lab_page\\.js$/.test(s.src)), markers: document.querySelectorAll("#hero-chart .pt").length })`);
+  check(fileRun.compute === "page" && fileRun.pageScript, `file:// page falls back to lab_page.js on the page thread (${JSON.stringify(fileRun)})`);
+  check(fileRun.digest === httpRun.digest && fileRun.markers > 0, `file:// run matches the worker run (digest ${fileRun.digest}, ${fileRun.markers} markers)`);
 } catch (e) {
   check(false, `harness error: ${e && e.stack}`);
 } finally {
@@ -385,7 +402,9 @@ try {
 check(consoleErrors.length === 0, `console errors: ${JSON.stringify(consoleErrors).slice(0, 600)}`);
 check(cspViolations.length === 0, `CSP violations: ${JSON.stringify(cspViolations).slice(0, 600)}`);
 check(foreignRequests.length === 0, `requests other than the page's own files: ${JSON.stringify(foreignRequests).slice(0, 600)}`);
-check(server.requests.some((r) => r === "/app.js") && !server.requests.some((r) => r.endsWith(".wasm")), "WASM came embedded in app.js (no .wasm fetch)");
+check(server.requests.some((r) => r === "/lab_worker.js") && !server.requests.some((r) => r.endsWith(".wasm")), "WASM came embedded in lab_worker.js (no .wasm fetch)");
+const appJs = fs.readFileSync(path.join(DIST, "app.js"));
+check(appJs.length < 128 * 1024 && !appJs.includes(fs.readFileSync(WASM).subarray(0, 48).toString("base64")), `app.js carries no module bytes (${appJs.length} B)`);
 
 for (const r of results) {
   console.log(`  ${r.state.padEnd(15)} heroTop=${r.heroTop} heroBottom=${r.heroBottom} overflow=${r.overflow}px axe=${r.axe} minControl=${r.minControl}px (${r.controls} controls) minPointTarget=${r.minPointTarget}px dom=${r.dom} markers=${r.markers} fonts=${r.fonts}/3`);

@@ -1,9 +1,9 @@
 // Page orchestrator: loads the WASM engines, runs the selected workload, and keeps the chart,
 // scorecard, trace, URL and screen-reader announcements in step.
 
-import { LabCallError, LabWasm } from "./wasm_bridge.js";
-import { compileEmbedded } from "./embedded_wasm.js";
-import { Compute } from "./compute.js";
+import { LabCallError, errorBody } from "./lab_error.js";
+import { openLab } from "./lab_client.js";
+import type { Lab } from "./lab_api.js";
 import { int } from "./format.js";
 import { MNAME, PROJ, ParetoChart, fmt, metricName, rafValue, type PointGroup } from "./pareto_svg.js";
 import { drawTrace } from "./trace_svg.js";
@@ -43,7 +43,7 @@ function h<K extends keyof HTMLElementTagNameMap>(parent: Element | null, tag: K
 const nextPaint = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 interface State {
-  wasm: LabWasm | null;
+  lab: Lab | null;
   presets: PresetMeta[];
   preset: PresetMeta | null;
   config: LabConfig | null;
@@ -65,7 +65,7 @@ const still = () => root.getAttribute("data-still") === "1";
 const mobileMq = window.matchMedia("(max-width: 760px)");
 
 const st: State = {
-  wasm: null,
+  lab: null,
   presets: [],
   preset: null,
   config: null,
@@ -83,7 +83,6 @@ const st: State = {
 };
 
 let chart: ParetoChart;
-let compute: Compute | null = null;
 let runSeq = 0;
 let insp: Inspectors | null = null;
 
@@ -99,11 +98,7 @@ function setState(s: "loading" | "busy" | "ready" | "error"): void {
   document.body.setAttribute("data-state", s);
 }
 
-function errorParts(e: unknown): { code: string; message: string } {
-  if (e instanceof LabCallError) return { code: e.code, message: e.message };
-  if (e instanceof Error) return { code: e.name || "ERROR", message: e.message };
-  return { code: "ERROR", message: String(e) };
-}
+const errorParts = (e: unknown) => errorBody(e);
 
 function showFatal(e: unknown): void {
   const { code, message } = errorParts(e);
@@ -141,7 +136,8 @@ function codecQuery(params: URLSearchParams): string {
 }
 
 function writeUrl(): void {
-  if (!st.wasm || !st.config) return;
+  const b = st.bundle;
+  if (!b || !st.config) return;
   const cur = new URLSearchParams(window.location.search);
   const out: string[] = [];
   for (const k of ["theme", "still"]) {
@@ -152,12 +148,8 @@ function writeUrl(): void {
   if (st.log) out.push("log=1");
   if (st.raf !== defaultRaf()) out.push(`raf=${st.raf}`);
   if (insp && insp.activeTab !== "pages") out.push(`tab=${insp.activeTab}`);
-  try {
-    out.push(st.wasm.encodeUrl(st.config));
-  } catch (e) {
-    const { code, message } = errorParts(e);
-    showNotice(`This configuration could not be written to the address bar: ${message}`, code);
-  }
+  if (b.query !== null) out.push(b.query);
+  else if (b.queryError) showNotice(`This configuration could not be written to the address bar: ${b.queryError.message}`, b.queryError.code);
   window.history.replaceState(null, "", `?${out.join("&")}`);
 }
 
@@ -347,7 +339,8 @@ function renderAll(): void {
 // ------------------------------------------------------------------ running
 
 async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean }): Promise<boolean> {
-  if (!st.wasm) return false;
+  const lab = st.lab;
+  if (!lab) return false;
   stopReplay();
   setState(st.bundle ? "busy" : "loading");
   const rs = $("run-status");
@@ -357,9 +350,16 @@ async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean
   const mySeq = ++runSeq;
   let bundle: RunBundle;
   try {
-    if (!compute) throw new LabCallError({ code: "NOT_READY", message: "engines not loaded" });
-    const r = await compute.runBoth(cfg);
-    bundle = { preset, config: cfg, run: r.run, pareto: r.pareto, runMs: r.runMs, sweepMs: r.sweepMs };
+    const r = await lab.runBoth(cfg);
+    // The seed query for the address bar, the seed URL and the export, encoded once per run.
+    let query: string | null = null;
+    let queryError: { code: string; message: string } | null = null;
+    try {
+      query = await lab.encodeUrl(cfg);
+    } catch (e) {
+      queryError = errorParts(e);
+    }
+    bundle = { preset, config: cfg, run: r.run, pareto: r.pareto, runMs: r.runMs, sweepMs: r.sweepMs, query, queryError };
     document.body.setAttribute("data-compute", r.where);
   } catch (e) {
     if (mySeq !== runSeq) return false;
@@ -632,17 +632,17 @@ function onSelect(g: PointGroup | null): void {
 }
 
 async function main(): Promise<void> {
+  // Start the worker first: it decodes and compiles the module while the page wires itself up.
+  const opening = openLab();
   wireTheme();
   chart = new ParetoChart($("hero-chart") as unknown as SVGSVGElement, $("chart-wrap"), $("pt-tip"), onSelect);
   placeControls();
   wireControls();
-  let wasm: LabWasm;
+  let lab: Lab;
   try {
-    const module = await compileEmbedded();
-    wasm = await LabWasm.fromModule(module);
-    st.wasm = wasm;
-    compute = new Compute(module, wasm);
-    st.presets = wasm.listPresets();
+    lab = await opening;
+    st.lab = lab;
+    st.presets = await lab.listPresets();
   } catch (e) {
     showFatal(e);
     return;
@@ -664,8 +664,9 @@ async function main(): Promise<void> {
   let cfg = preset.config;
   if (params.has("v")) {
     try {
-      cfg = wasm.decodeUrl(codecQuery(params));
-      preset = st.presets.find((p) => p.slug === cfg.preset_slug) ?? preset;
+      const decoded = await lab.decodeUrl(codecQuery(params));
+      cfg = decoded;
+      preset = st.presets.find((p) => p.slug === decoded.preset_slug) ?? preset;
     } catch (e) {
       const { code, message } = errorParts(e);
       showNotice(`The configuration in the address was rejected (${message}). Showing ${preset.name} instead.`, code);
@@ -674,7 +675,7 @@ async function main(): Promise<void> {
   }
   select.value = preset.slug;
   insp = new Inspectors({
-    wasm: () => st.wasm,
+    lab: () => st.lab,
     bundle: () => st.bundle,
     run: (c) => run(c, st.presets.find((p) => p.slug === c.preset_slug) ?? st.preset ?? preset, { keepView: true }),
     announce,

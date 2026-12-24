@@ -6,7 +6,8 @@
 // input and the response buffer with `dealloc(ptr, len)`; a non-zero return code is a bug. The
 // module returns 0 instead of a response while 16 responses (or 4 MiB of them) are unfreed.
 
-import type { Envelope, FilterProbeResult, KeyProbeResult, LabConfig, LabErrorBody, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
+import { LabCallError } from "./lab_error.js";
+import type { Envelope, FilterProbeResult, KeyProbeResult, LabConfig, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
 
 interface LabExports {
   memory: WebAssembly.Memory;
@@ -36,15 +37,7 @@ const REQUIRED: readonly (keyof LabExports)[] = [
   "lab_probe_key",
 ];
 
-/** A structured error reported by the module (validation) or by the bridge (ABI misuse). */
-export class LabCallError extends Error {
-  readonly code: string;
-  constructor(body: LabErrorBody) {
-    super(body.message);
-    this.name = "LabCallError";
-    this.code = body.code;
-  }
-}
+export { LabCallError };
 
 export class LabWasm {
   private readonly x: LabExports;

@@ -16,10 +16,10 @@ You need Rust (rustup), Node 22 or newer, and Chrome or Chromium for the browser
 ```sh
 scripts/build_wasm.sh                          # dist/btree_lsm_lab.wasm: wasm-opt -Oz, <= 320 KiB, 0 imports
 npm --prefix web ci --include=dev --ignore-scripts
-npm --prefix web run build                     # web/dist/ (the module is embedded in app.js)
+npm --prefix web run build                     # web/dist/ (the module is embedded in lab_worker.js)
 ```
 
-Then open `web/dist/index.html` straight from disk. The page makes no network requests: the fonts, the module and the code are all in `web/dist/`. When the page is served over http(s) by any static file server, the two long calls (three-engine run and sweep) run in a worker. When it is opened as a `file://` page they run on the page thread.
+Then open `web/dist/index.html` straight from disk. The page makes no network requests: the fonts, the module and the code are all in `web/dist/`. When the page is served over http(s) by any static file server, the module lives in a worker: `lab_worker.js` carries it, decodes and compiles it and runs every engine call, so the page thread (`app.js`, which holds no module bytes) only draws. A `file://` page cannot start a worker, so there the page loads `lab_page.js`, a second bundle with the same module, and runs it on the page thread.
 
 URL options: `?preset=<slug>`, `?theme=light|dark` (otherwise the system setting, then your last choice), `?still=1` (no motion), `?y=<px>` (scroll position). The **Copy seed URL** button in the mixer encodes a full configuration.
 

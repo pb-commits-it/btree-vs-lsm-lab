@@ -1,4 +1,5 @@
-// The optimized module ships inside app.js as base64 (build.mjs), so the page never fetches it.
+// The optimized module ships as base64 inside lab_worker.js and lab_page.js (build.mjs), so it
+// is never fetched.
 import wasmBase64 from "virtual:wasm-base64";
 
 function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
@@ -8,7 +9,7 @@ function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** Compile the embedded module once; the page and the background worker both instantiate it. */
+/** Compile the embedded module once; the worker (or the page-thread fallback) instantiates it. */
 export function compileEmbedded(): Promise<WebAssembly.Module> {
   return WebAssembly.compile(decodeBase64(wasmBase64));
 }

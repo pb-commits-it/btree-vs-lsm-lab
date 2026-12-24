@@ -100,7 +100,7 @@ env -u NODE_ENV npm --prefix "${ROOT}/web" ci --include=dev --ignore-scripts --n
 echo "==> UI: TypeScript strict type check"
 env -u NODE_ENV npm --prefix "${ROOT}/web" run typecheck
 
-echo "==> UI: build web/dist (WASM embedded in app.js)"
+echo "==> UI: build web/dist (WASM embedded in lab_worker.js and lab_page.js, not app.js)"
 env -u NODE_ENV npm --prefix "${ROOT}/web" run build
 
 echo "==> Reports name the artifacts this build produces (tools/check_artifacts.mjs)"

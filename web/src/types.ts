@@ -281,4 +281,7 @@ export interface RunBundle {
   pareto: ParetoResult;
   runMs: number;
   sweepMs: number;
+  /** The config as a URL query (null if the module would not encode it). */
+  query: string | null;
+  queryError: LabErrorBody | null;
 }
