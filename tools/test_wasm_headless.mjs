@@ -211,10 +211,20 @@ function fuzzPass(verbose) {
   }
   check(held.length >= 1 && held.length < 32, `outstanding host alloc cap enforced (${held.length} x 1 MiB)`);
   for (const p of held) check(x.dealloc(p, ONE_MIB) === 0, "free hoarded buffer");
-  log(`alloc bounds ok (cap ${held.length} MiB outstanding)`);
+  // Host buffer count cap, independent of the byte cap: 64 small buffers, then 0.
+  const small = [];
+  for (let i = 0; i < 80; i++) {
+    const p = x.alloc(16);
+    if (p === 0) break;
+    small.push(p);
+  }
+  check(small.length === 64, `outstanding host alloc count capped at 64 (${small.length} x 16 B)`);
+  check(x.alloc(1) === 0, "alloc refused at the host count cap");
+  for (const p of small) check(x.dealloc(p, 16) === 0, "free small hoarded buffer");
+  log(`alloc bounds ok (cap ${held.length} MiB outstanding, ${small.length} buffers)`);
 
-  // Outstanding-response caps: a host that never frees responses gets 0 (no work, no
-  // allocation) instead of exhausting memory and trapping.
+  // Outstanding-response count cap: checked before any work, so at 16 held responses every
+  // entry point returns 0 and allocates nothing.
   const live0 = x.lab_live_allocations();
   const responses = [];
   for (let i = 0; i < 64; i++) {
@@ -232,7 +242,10 @@ function fuzzPass(verbose) {
   for (const [p, l] of responses) check(x.dealloc(p, l) === 0, "free hoarded response");
   const after = noTrap("call after freeing", () => take(x.lab_list_presets()));
   check(after?.ok === true, "calls succeed again once responses are freed");
-  // Byte cap: ~0.5 MiB three-engine responses stop at 4 MiB, before the count cap.
+  // Byte cap: checked once a response has been built (its size is known only then). A response
+  // that would take the held bytes over 4 MiB is dropped (the run did its work) and 0 returned;
+  // nothing is retained, and a smaller response still fits. ~0.5 MiB three-engine responses
+  // stop at 4 MiB, before the count cap.
   const bigCfg = enc.encode(JSON.stringify({ ops: 3000, key_bytes: 64, value_bytes: 1024, key_space: 65536 }));
   const bp = x.alloc(bigCfg.length);
   new Uint8Array(x.memory.buffer, bp, bigCfg.length).set(bigCfg);
@@ -245,6 +258,14 @@ function fuzzPass(verbose) {
   const each = bigs[0]?.[1] ?? 0;
   const total = bigs.reduce((a, [, l]) => a + l, 0);
   check(bigs.length > 1 && bigs.length < 16 && total <= 4 * ONE_MIB && total + each > 4 * ONE_MIB, `outstanding response bytes capped at 4 MiB (${bigs.length} x ${each} B held)`);
+  const liveAtByteCap = x.lab_live_allocations();
+  const bytesAtByteCap = x.lab_live_bytes();
+  check(noTrap("run at the byte cap", () => x.lab_run_three(bp, bigCfg.length)) === 0n, "lab_run_three refused at the response byte cap");
+  check(x.lab_live_allocations() === liveAtByteCap && x.lab_live_bytes() === bytesAtByteCap, `a response refused at the byte cap is not retained (${x.lab_live_allocations() - liveAtByteCap} buffers, ${x.lab_live_bytes() - bytesAtByteCap} B)`);
+  const smallAtByteCap = noTrap("small response at the byte cap", () => x.lab_list_presets());
+  const smallPair = smallAtByteCap ? unpack(smallAtByteCap) : null;
+  check(smallPair !== null && smallPair[1] > 0 && total + smallPair[1] <= 4 * ONE_MIB, `a smaller response still fits under the byte cap (${smallPair?.[1]} B)`);
+  if (smallPair) check(x.dealloc(smallPair[0], smallPair[1]) === 0, "free small response");
   for (const [p, l] of bigs) check(x.dealloc(p, l) === 0, "free hoarded run response");
   check(x.dealloc(bp, bigCfg.length) === 0 && x.dealloc(cp, cfgBytes.length) === 0, "free run inputs");
   check(x.lab_live_allocations() === live0, `no buffers left after the response-cap test (${x.lab_live_allocations() - live0})`);
