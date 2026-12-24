@@ -13,8 +13,10 @@ fn filter_lab_probe_reproduces_c3_ribbon_vs_bloom() {
     let (none, bloom, ribbon) = (&r.filters[0], &r.filters[1], &r.filters[2]);
     assert_eq!(none.empirical_fpr, 1.0);
     assert_eq!(none.false_positives, 100_000);
-    assert_eq!(bloom.false_negatives + ribbon.false_negatives, 0);
+    // A failed Ribbon solve reports zero false negatives trivially: require a real solve first.
     assert!(!ribbon.ribbon_solve_failed);
+    assert!(ribbon.ribbon_r_bits > 0 && ribbon.serialized_bytes > 0);
+    assert_eq!(bloom.false_negatives + ribbon.false_negatives, 0);
     assert_eq!((ribbon.ribbon_width, ribbon.ribbon_r_bits), (64, 9));
     assert!(ribbon.serialized_bytes <= bloom.serialized_bytes);
     assert!(
@@ -63,6 +65,12 @@ fn filter_lab_probe_enforces_caps_and_is_deterministic() {
     );
     for n in [1u32, 2, 17, 127, 128, 511, 512] {
         let r = probe_filters(n, 1000, 1, 3).expect("small");
+        let ribbon = &r.filters[2];
+        assert_eq!(ribbon.kind, FilterKind::Ribbon);
+        assert!(
+            !ribbon.ribbon_solve_failed && ribbon.ribbon_r_bits > 0,
+            "n={n}: the Ribbon filter must be solved before its false negatives mean anything"
+        );
         assert!(r.filters.iter().all(|f| f.false_negatives == 0), "n={n}");
     }
 }

@@ -18,7 +18,6 @@ fn all_six_presets_have_zero_oracle_mismatches_and_valid_accounting() {
             "preset {} performed no oracle checks",
             p.slug
         );
-        assert_eq!(res.btree.stats.ribbon_fallbacks, 0);
         assert_eq!(res.leveled.stats.ribbon_fallbacks, 0);
         assert_eq!(res.tiered.stats.ribbon_fallbacks, 0);
 

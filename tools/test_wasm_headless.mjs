@@ -169,6 +169,7 @@ console.log("==> happy paths: pareto, filter probe, URL decode");
   if (probe?.ok) {
     const [none, bloom, ribbon] = probe.data.filters;
     check(none.kind === "none" && bloom.kind === "bloom" && ribbon.kind === "ribbon", "filter order");
+    check(!ribbon.ribbon_solve_failed && ribbon.ribbon_r_bits > 0, `Ribbon solved (r = ${ribbon.ribbon_r_bits})`);
     check(bloom.false_negatives === 0 && ribbon.false_negatives === 0, "0 false negatives");
     check(probe.data.bloom_over_ribbon >= 2.0, `Ribbon >= 2x lower FPR (${probe.data.bloom_over_ribbon})`);
     console.log(`  bloom fpr=${bloom.empirical_fpr} ribbon fpr=${ribbon.empirical_fpr}`);
