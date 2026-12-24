@@ -11,7 +11,7 @@ The engines are written in Rust and compiled to a WebAssembly module with no imp
 
 ## Run it
 
-You need Rust (rustup), Node 22 or newer, and Chrome or Chromium for the browser checks.
+You need Rust (rustup), Node 22 or newer, and Chrome or Chromium for the browser checks. The browser tools and `scripts/verify.sh` use `CHROME_BIN` if it is set, otherwise the first of `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, `/usr/bin/chromium` and `/usr/bin/chromium-browser` that exists (`node tools/cdp_helper.mjs --chrome-path` prints the one it picks).
 
 ```sh
 scripts/build_wasm.sh                          # dist/btree_lsm_lab.wasm: wasm-opt -Oz, <= 320 KiB, 0 imports
@@ -27,6 +27,8 @@ URL options: `?preset=<slug>`, `?theme=light|dark` (otherwise the system setting
 
 All numbers below come from runs on one machine: AMD Ryzen 7 9700X, 16 threads, Node v24.8.0, Chrome 159. The machine was shared with other work, so the 1-minute load average is given with each timing. GPU: not measured.
 
+Every number was measured on the tree of the parent of the commit that added them (git tree `02bf9a26b1e33fabee2491c33ae6b85495d0dbfd`). The timing and Lighthouse results are committed as JSON in [`bench/`](bench/): `bench/bench_wasm.json` and `bench/lighthouse-summary.json` record the command, the git commit and tree hash, the CPU model, the thread count and the load averages.
+
 ### C1: every read checked against a reference map
 
 An ordered map (`BTreeMap`) runs the same trace next to the engines. Every GET and SCAN result of every engine is compared with it, and the whole key space is compared once more at the end.
@@ -40,7 +42,7 @@ Per preset: Random Write Storm 724, Zipfian Skewed Mixed 1,959, Negative-Lookup 
 
 ### C2: amplification per preset (4,000 ops each)
 
-WAF is bytes written to 4 KiB pages divided by the logical bytes the workload wrote. RAF is pages read per GET (point) or per SCAN (scan), whichever the preset issues. SAF is bytes on disk at the end divided by the live logical bytes. The lowest WAF, RAF and SAF in each row are in **bold**.
+WAF is bytes written to 4 KiB pages divided by the logical bytes the workload wrote (key plus value bytes of each PUT, key bytes of each DELETE). RAF is pages read per GET (point) or per SCAN (scan), whichever the preset issues. SAF is bytes on disk at the end (data, index and filter pages; not the write-ahead log) divided by the live logical bytes; when no live data remains it is undefined, reported as `null` and shown as —. The lowest WAF, RAF and SAF in each row are in **bold**.
 
 | Preset (seed) | RAF | B+Tree WAF / RAF / SAF | Leveled WAF / RAF / SAF | Tiered WAF / RAF / SAF |
 |---|---|---|---|---|
@@ -79,54 +81,54 @@ The SHA-256 of each preset's full result is the same from the native x86_64 buil
 
 | Preset | Digest (first 16 hex) |
 |---|---|
-| random-write-heavy | c3e904c1c29e3bb0 |
-| zipfian-point-reads | 821bff4c842a0f0c |
-| negative-lookup-storm | d33dfe5ecaaff7cd |
-| range-scan-analytics | fdbf6e8313e1170b |
-| tombstone-delete-churn | 4051e807253ef0f2 |
-| sequential-bulk-ingest | 31a507a9a53278e1 |
+| random-write-heavy | f4d32c9cedbb73a5 |
+| zipfian-point-reads | 278865d82166fc2d |
+| negative-lookup-storm | c043ca88f8c2d3e0 |
+| range-scan-analytics | a91bd033135d0d3d |
+| tombstone-delete-churn | f7a3864b5914b78c |
+| sequential-bulk-ingest | 886ef731c17d55ae |
 
-Over three back-to-back stress passes the module's memory stayed at 18.44 MiB (cap 32 MiB) with 0 live buffers after each pass. The headless harness ran 1,165 checks, including 26 malformed-config cases on two entry points.
+Over three back-to-back stress passes the module's memory stayed at 18.38 MiB (cap 32 MiB) with 0 live buffers after each pass. The headless harness ran 1,294 checks, including 26 malformed-config cases on two entry points and the caps on unfreed buffers: at most 64 host input buffers (2 MiB) and 16 responses (4 MiB) may be outstanding; beyond that `alloc` and every entry point return 0 instead of allocating.
 
 ### C5: size and CPU time
 
-Commit ad645c9, `node tools/bench_wasm.mjs`, load average 16.4 at the start and 16.0 at the end.
+`node tools/bench_wasm.mjs bench/bench_wasm.json`, load average 25.3 at the start and 25.1 at the end. The cold rows start a fresh `node` process for every sample, so no compiled code is reused, and discard no samples; the other rows reuse one instance and discard 3 warmup runs.
 
 | Measure | n | p50 | p95 | Target | Met |
 |---|---:|---:|---:|---|---|
-| `dist/btree_lsm_lab.wasm` | – | 292,586 B (130,712 B gzip) | – | ≤ 320 KiB, 0 imports | yes |
-| Cold instantiate | 40 | 0.53 ms | 0.58 ms | p50 < 10 ms | yes |
-| Three engines, 4,000-op preset | 60 | 10.74 ms | 22.70 ms | p50 < 15 ms, p95 < 35 ms | yes |
-| 13-config sweep plus 3 active | 30 | 35.27 ms | 119.54 ms | p50 < 45 ms, p95 < 90 ms | p50 yes, p95 no |
+| `dist/btree_lsm_lab.wasm` | – | 295,812 B (132,223 B gzip) | – | ≤ 320 KiB, 0 imports | yes |
+| Cold start: compile + instantiate, fresh process | 40 | 1.39 ms | 4.28 ms | p50 < 10 ms | yes |
+| First three-engine run in that fresh process | 40 | 40.58 ms | 59.48 ms | – | – |
+| Three engines, 4,000-op preset | 60 | 16.25 ms | 35.33 ms | p50 < 15 ms, p95 < 35 ms | no |
+| 13-config sweep plus 3 active | 30 | 42.97 ms | 103.60 ms | p50 < 45 ms, p95 < 90 ms | p50 yes, p95 no |
 
-The sweep's p95 misses its target at this load. An earlier run at commit aabd4f8 and load 18 measured the sweep at 20.95 ms p50 and 58.60 ms p95; since then the sweep has also reported scan RAF for every point. A run at commit 0b1f0a5 and load 35 to 38 was slower on every timed row: three engines 43.3 ms p50, sweep 144.2 ms p50. Wall time on a shared machine tracks the load. GPU: not measured.
+V8 compiles WebAssembly functions lazily, so the compile + instantiate row is small and the first run in a fresh process pays for compiling the functions it calls; that first run is reported without a target. At this load the run misses the three-engine p50 (16.25 ms against 15 ms), the three-engine p95 (35.33 ms against 35 ms) and the sweep p95 (103.60 ms against 90 ms); process CPU time, recorded alongside, was 15.81 ms p50 / 30.28 ms p95 for three engines and 34.86 ms p50 / 94.68 ms p95 for the sweep. Wall time on a shared machine tracks the load. GPU: not measured.
 
-Page bundle: `app.js` 456,344 B (195,762 B gzip, module included), `lab_worker.js` 2,631 B, `styles.css` 36,507 B, `index.html` 25,431 B, eight WOFF2 files 155,592 B.
+Page bundle: `app.js` 461,767 B (197,446 B gzip, module included), `lab_worker.js` 2,682 B, `styles.css` 36,880 B, `index.html` 25,904 B, eight WOFF2 files 155,592 B.
 
 ### Browser checks
 
-`tools/verify_ui_cdp.mjs` loads the built page in headless Chrome at 1024×768, 1170×800, 1280×720, 1440×900, 1920×1080 and 390×844, in both themes. In all 12 states it found:
+`tools/verify_ui_cdp.mjs` loads the built page in headless Chrome at 1024×768, 1170×800, 1280×720, 1440×900, 1920×1080 and 390×844, in both themes. In each of the 12 states it checks the page as loaded, then opens each of the four inspector tabs, the Method dialog and, at 390×844 where its button is shown, the Controls dialog. It found:
 
-- 0 axe-core violations.
-- 0 px horizontal overflow.
-- 0 console errors.
-- 0 requests other than the page's own files.
-- Every control at least 44 × 44 px.
-- At most 834 DOM elements.
+- 0 axe-core violations and 0 px horizontal overflow in every one of those views.
+- Every visible control at least 44 × 44 px in every one of those views.
+- Every chart marker's pointer target at least 44 px across (11 markers per state), and a mouse click at each marker's centre selects that marker.
+- 0 console errors and 0 requests other than the page's own files.
+- At most 836 DOM elements as loaded and at most 1,011 with a tab or dialog open.
 - All 3 font families loaded.
 
 The hero chart is inside the first viewport at every size: at 1440×900 it ends at y = 771 and at 390×844 at y = 700.
 
-The same tool opens both plates. All three embedded font families load, and the tightest of the 169 text elements still has 8.5% spare width and 9.7% spare height inside its box. It passed again inside a clean `ubuntu:24.04` container whose only system fonts were DejaVu.
+The same tool opens both plates. All three embedded font families load, and the tightest of the 169 text elements still has 8.5% spare width and 9.7% spare height inside its box. The same check passed inside a clean `ubuntu:24.04` container whose only system fonts were DejaVu, on the measured tree.
 
-Lighthouse 13.9.1 (commit ad645c9, served with brotli from a local static server, load average about 15):
+`node tools/lighthouse_4state.mjs <out-dir>` (Lighthouse 13.9.1, `--only-categories=performance,accessibility,best-practices`, `--preset=desktop` for the desktop rows; served with brotli from the local static server in `tools/cdp_helper.mjs`), load average 32 to 34:
 
 | Form | Theme | Performance | Accessibility | Best practices | LCP | TBT | CLS |
 |---|---|---:|---:|---:|---:|---:|---:|
-| desktop | light | 1.00 | 1.00 | 1.00 | 0.7 s | 0 ms | 0.000 |
-| desktop | dark | 1.00 | 1.00 | 1.00 | 0.7 s | 0 ms | 0.000 |
-| mobile | light | 1.00 | 1.00 | 1.00 | 0.9 s | 10 ms | 0.001 |
-| mobile | dark | 1.00 | 1.00 | 1.00 | 0.9 s | 0 ms | 0.001 |
+| desktop | light | 0.99 | 1.00 | 1.00 | 0.7 s | 60 ms | 0.000 |
+| desktop | dark | 1.00 | 1.00 | 1.00 | 0.7 s | 0 ms | 0.000 |
+| mobile | light | 0.98 | 1.00 | 1.00 | 1.9 s | 10 ms | 0.001 |
+| mobile | dark | 1.00 | 1.00 | 1.00 | 0.9 s | 0 ms | 0.001 |
 
 ## Reproduce
 
@@ -135,8 +137,9 @@ cargo test --workspace --locked                                         # C1, C2
 cargo test --release --locked -p storage-core --test oracle_fuzz_tests --test filter_tests -- --nocapture
                                                                         # prints the C1 fuzz totals and C3 rates
 scripts/build_wasm.sh && node tools/test_wasm_headless.mjs              # C4 parity, bounds and memory
-node tools/bench_wasm.mjs bench.json                                    # C5 (records commit, host and load)
-npm --prefix web run build && node tools/verify_ui_cdp.mjs target/ui-verify   # 12 states and the plates
+node tools/bench_wasm.mjs bench/bench_wasm.json                         # C5 (records commit, tree, CPU and load)
+npm --prefix web run build && node tools/verify_ui_cdp.mjs target/ui-verify   # 12 states, their tabs and dialogs, the plates
+node tools/lighthouse_4state.mjs target/lighthouse                      # Lighthouse, 4 states (npx lighthouse@13.9.1)
 node tools/generate_plates.mjs                                          # redraw assets/*.svg from the module
 ```
 
@@ -144,7 +147,11 @@ node tools/generate_plates.mjs                                          # redraw
 
 ## Method and caveats
 
-- This is a simulation of storage engines, not a database. Nothing is written to a disk. Each engine keeps its pages in memory and counts a page read when the page is not in its own LRU buffer (32 pages by default). It counts a page write when a dirty page is written back, a page splits, a MemTable is flushed or a compaction writes a new SSTable. Real systems add a filesystem, a device and its own write amplification, caches and concurrency, none of which are modelled.
+- This is a simulation of storage engines, not a database. Nothing is written to a disk. Each engine keeps its pages in memory and counts a page read when the page is not in its own LRU buffer (32 pages by default). It counts a page write when a dirty page is written back (on eviction, every checkpoint interval and at the end), when a MemTable is flushed and when a compaction writes a new SSTable. A B+Tree split only dirties its two pages; the ledger lists those as pages dirtied and its pages written column holds only the writes issued while an event ran. Real systems add a filesystem, a device and its own write amplification, caches and concurrency, none of which are modelled.
+- An SSTable's fence index is split into 4 KiB index pages, with the first key of each index page kept in the table handle (a partitioned index), so a lookup reads the one index page holding the fence pointer it lands on, and a scan reads each further index page as it crosses into it. A filter probe reads the filter pages holding the bits it inspects: a Bloom probe stops at its first zero bit, and a Ribbon query reads one page, or two when its band straddles a page boundary. In the six presets every index and filter fits in one page.
+- SAF is undefined when no live data remains at the end (an empty or deleted-to-empty trace). Such configurations are left out of the 3D non-dominated set and the WAF × SAF and RAF × SAF frontiers and stay in WAF × RAF; configurations without GETs or SCANs have no RAF and rank last on RAF in 3D.
+- The workload generator issues exactly the configured warmup PUTs and then draws each operation type with its weight; a type with weight 0 never appears. Missing GETs read keys that are never inserted. A DELETE drawn when there is nothing to delete is a blind DELETE of an absent key.
+- Seeds are limited to 0 … 2^53 − 1, the integers a JSON number holds exactly in a browser; larger seeds are rejected, not rounded.
 - The counts are in whole 4 KiB pages. A partly filled page costs the same as a full one.
 - The scale is small: 4,000 operations over a key space of at most 4,096 keys, so trees are 3 or 4 levels and LSMs have a few levels or tiers. Orderings can change at other sizes and with other parameters. The sweep shows how much they move within the 13 configurations it covers.
 - WAF excludes the write-ahead log by default. The method drawer can include it, and the chart footnote says which is on.
@@ -155,7 +162,7 @@ node tools/generate_plates.mjs                                          # redraw
 
 There is no hosted CI. Run the checks locally:
 
-- `scripts/verify.sh`: hygiene checks (no `unsafe` in `storage-core`, no forbidden DOM sinks), then on Rust 1.85.0 and stable: fmt, clippy `-D warnings`, the workspace tests and a wasm32 build. It then runs the wasm size and import gates, the plate freshness check, the headless parity harness and the browser tests (`test_wasm_dom`, `test_ui_scenarios`, `verify_ui_cdp`).
+- `scripts/verify.sh`: hygiene checks (no `unsafe` in `storage-core`, no forbidden DOM sinks), then on Rust 1.85.0 and stable: fmt, clippy `-D warnings`, the workspace tests and a wasm32 build. It then runs the wasm size and import gates, the plate freshness check, the headless parity harness and the browser tests (`test_wasm_dom`, `test_ui_scenarios`, `verify_ui_cdp`), with the browser found as described under [Run it](#run-it).
 - `scripts/security.sh`: gitleaks over the tree and the history, `cargo audit --deny warnings`, and `npm audit` for the web build tools. The web page has no runtime dependencies.
 
 The page runs under a strict Content Security Policy: no inline scripts or styles, `connect-src 'none'`, and only `'wasm-unsafe-eval'` added for the module.

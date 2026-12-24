@@ -1,0 +1,107 @@
+{
+  "schema": "btree-vs-lsm-lab/lighthouse/v1",
+  "recorded_at_utc": "2026-12-24T11:51:08.532Z",
+  "command": "node tools/lighthouse_4state.mjs <out-dir>",
+  "lighthouse": "lighthouse@13.9.1 --only-categories=performance,accessibility,best-practices --chrome-flags=\"--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage\" --max-wait-for-load=90000 [--preset=desktop]",
+  "served": "web/dist over http://127.0.0.1:<port> with brotli (tools/cdp_helper.mjs startStaticServer)",
+  "git": {
+    "sha": "efbaafe54f635e66dca431ccc3d86ca1f09613a8",
+    "tree": "02bf9a26b1e33fabee2491c33ae6b85495d0dbfd",
+    "dirty": false
+  },
+  "chrome": "Google Chrome 159.0.8154.58",
+  "node": "v24.8.0",
+  "host": {
+    "cpu_model": "AMD Ryzen 7 9700X 8-Core Processor",
+    "cpu_count": 16
+  },
+  "gpu": "not measured",
+  "ok": true,
+  "targets": {
+    "performance": ">= 0.95",
+    "accessibility": "1.00",
+    "best_practices": "1.00"
+  },
+  "results": [
+    {
+      "form": "desktop",
+      "theme": "light",
+      "lighthouse_version": "13.9.1",
+      "performance": 0.99,
+      "accessibility": 1,
+      "best_practices": 1,
+      "fcp": "0.3 s",
+      "lcp": "0.7 s",
+      "lcp_ms": 690,
+      "speed_index": "0.7 s",
+      "tbt": "60 ms",
+      "tbt_ms": 64,
+      "cls": 0,
+      "loadavg_1m_before": 33.91,
+      "loadavg_1m_after": 32.41,
+      "not_perfect": [
+        "largest-contentful-paint=0.99",
+        "total-blocking-time=0.99"
+      ]
+    },
+    {
+      "form": "desktop",
+      "theme": "dark",
+      "lighthouse_version": "13.9.1",
+      "performance": 1,
+      "accessibility": 1,
+      "best_practices": 1,
+      "fcp": "0.2 s",
+      "lcp": "0.7 s",
+      "lcp_ms": 663,
+      "speed_index": "0.4 s",
+      "tbt": "0 ms",
+      "tbt_ms": 0,
+      "cls": 0,
+      "loadavg_1m_before": 32.41,
+      "loadavg_1m_after": 34.16,
+      "not_perfect": [
+        "largest-contentful-paint=0.99"
+      ]
+    },
+    {
+      "form": "mobile",
+      "theme": "light",
+      "lighthouse_version": "13.9.1",
+      "performance": 0.98,
+      "accessibility": 1,
+      "best_practices": 1,
+      "fcp": "1.9 s",
+      "lcp": "1.9 s",
+      "lcp_ms": 1871,
+      "speed_index": "1.9 s",
+      "tbt": "10 ms",
+      "tbt_ms": 8,
+      "cls": 0.001,
+      "loadavg_1m_before": 34.16,
+      "loadavg_1m_after": 33.75,
+      "not_perfect": [
+        "first-contentful-paint=0.88",
+        "largest-contentful-paint=0.98"
+      ]
+    },
+    {
+      "form": "mobile",
+      "theme": "dark",
+      "lighthouse_version": "13.9.1",
+      "performance": 1,
+      "accessibility": 1,
+      "best_practices": 1,
+      "fcp": "0.9 s",
+      "lcp": "0.9 s",
+      "lcp_ms": 901,
+      "speed_index": "1.5 s",
+      "tbt": "0 ms",
+      "tbt_ms": 0,
+      "cls": 0.001,
+      "loadavg_1m_before": 33.75,
+      "loadavg_1m_after": 32.31,
+      "not_perfect": []
+    }
+  ]
+}
