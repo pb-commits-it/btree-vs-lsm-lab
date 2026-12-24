@@ -220,7 +220,6 @@ const result = {
     cpu_count: cpus.length,
     total_mem_bytes: os.totalmem(),
     node: process.version,
-    v8: process.versions.v8,
     loadavg_start: loadStart,
     loadavg_end: loadEnd,
   },

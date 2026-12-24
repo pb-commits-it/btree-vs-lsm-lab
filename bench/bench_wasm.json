@@ -27,7 +27,6 @@
     "cpu_count": 16,
     "total_mem_bytes": 64893919232,
     "node": "v24.8.0",
-    "v8": "13.6.233.10-node.27",
     "loadavg_start": [
       18.46,
       22.75,
