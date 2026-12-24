@@ -3,9 +3,15 @@
 //
 // Page states: 1024x768, 1170x800, 1280x720, 1440x900, 1920x1080 and 390x844, each in the light
 // and the dark theme. Per state: axe-core 0 violations, 0px horizontal overflow, 0 console
-// errors, 0 requests other than the page's own files, every visible control >= 44x44 px,
-// < 1,500 DOM elements and the 3 bundled font families loaded. The hero chart position is
-// recorded at every size and must sit inside the first viewport at 1440x900 and 390x844.
+// errors, 0 requests other than the page's own files, < 1,500 DOM elements and the 3 bundled
+// font families loaded. The hero chart position is recorded at every size and must sit inside
+// the first viewport at 1440x900 and 390x844.
+//
+// Control sizes: every visible control must be >= 44x44 px on the page as loaded, with each of
+// the 4 inspector tabs open, with the Method dialog open and (where the button is shown, below
+// 761 px) with the Controls dialog open; axe and overflow are checked in each of those views
+// too. Chart markers are measured by their pointer target: each invisible hit circle must be
+// >= 44 px across, and a real mouse click at each marker's centre must select that marker.
 //
 // Plates (assets/architecture-{light,dark}.svg): opened as documents; the 3 embedded font
 // families must load from data: URLs (no other request), and every <text> must leave >= 8%
@@ -151,6 +157,36 @@ async function runAxe() {
   return evaluate(`axe.run(document, { resultTypes: ["violations"] }).then((r) => r.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, target: v.nodes[0] && v.nodes[0].target.join(" ") })))`);
 }
 
+// Hit circles of the chart markers, and each marker's centre in viewport coordinates.
+const POINT_TARGETS = `(() => {
+  const pts = [...document.querySelectorAll("#hero-chart .pt")];
+  return pts.map((p) => {
+    const hit = p.querySelector(".pt-hit").getBoundingClientRect();
+    return { key: p.getAttribute("data-key"), w: Math.round(hit.width * 10) / 10, h: Math.round(hit.height * 10) / 10, x: hit.left + hit.width / 2, y: hit.top + hit.height / 2 };
+  });
+})()`;
+
+async function clickAt(x, y) {
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    await page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+  }
+  await sleep(40);
+}
+
+// Measure one view (a tab or a dialog open): controls >= 44 px, overflow, axe.
+async function measureView(t, view, rows) {
+  await evaluate("document.fonts.ready.then(() => true)");
+  await sleep(120);
+  const m = await evaluate(MEASURE);
+  const axe = await runAxe();
+  rows.push({ view, controls: m.controls, minControlPx: m.minControlPx, overflowPx: m.overflowPx, axe: axe.length, dom: m.dom, small: m.small });
+  check(m.small.length === 0, `${t} ${view}: controls >= 44px (small: ${JSON.stringify(m.small).slice(0, 300)})`);
+  check(m.overflowPx === 0, `${t} ${view}: horizontal overflow ${m.overflowPx}px`);
+  check(axe.length === 0, `${t} ${view}: axe violations ${JSON.stringify(axe)}`);
+  check(m.dom < 1500, `${t} ${view}: DOM ${m.dom} < 1500`);
+  return m;
+}
+
 const PLATE_MEASURE = `(() => {
   const fams = [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/["']/g, ""));
   const texts = [...document.querySelectorAll("text")];
@@ -203,6 +239,50 @@ try {
       const axe = await runAxe();
       const shot = `ui-${theme}-${w}x${h}.png`;
       await chrome.screenshot(path.join(OUT, shot));
+      const t = `${tag} ${theme}`;
+
+      // Chart markers: 44 px pointer targets, and a click at each centre selects that marker.
+      await evaluate(`document.getElementById("hero-chart").scrollIntoView({ block: "center" })`);
+      await sleep(150);
+      const targets = await evaluate(POINT_TARGETS);
+      const smallTargets = targets.filter((p) => p.w < 44 || p.h < 44);
+      let missed = [];
+      for (const p of targets) {
+        await clickAt(p.x, p.y);
+        const sel = await evaluate(`document.querySelector('#hero-chart .pt[data-key=${JSON.stringify(p.key)}]')?.getAttribute("aria-selected")`);
+        if (sel !== "true") missed.push(p.key);
+      }
+      check(targets.length > 0 && smallTargets.length === 0, `${t}: chart marker pointer targets >= 44px (${targets.length} markers; small: ${JSON.stringify(smallTargets).slice(0, 200)})`);
+      check(missed.length === 0, `${t}: a click at each marker's centre selects it (missed: ${JSON.stringify(missed).slice(0, 200)})`);
+      const minTargetPx = targets.length ? Math.min(...targets.map((p) => Math.min(p.w, p.h))) : 0;
+
+      // Each inspector tab, then the dialogs.
+      const views = [];
+      for (const tab of ["pages", "filter", "mixer", "ledger"]) {
+        await evaluate(`document.getElementById("tab-${tab}").click()`);
+        await sleep(100);
+        if (tab === "filter") await waitFor(`document.querySelectorAll("#fl-body tr").length === 13`, `${t}: filter lab measured`);
+        await evaluate(`document.getElementById("tab-${tab}").scrollIntoView({ block: "start" })`);
+        await measureView(t, `tab ${tab}`, views);
+      }
+      await evaluate(`window.scrollTo(0, 0)`);
+      await evaluate(`document.getElementById("method-open").click()`);
+      await sleep(200);
+      check(await evaluate(`document.getElementById("method-dialog").open`), `${t}: Method dialog opened`);
+      await measureView(t, "Method dialog", views);
+      await evaluate(`document.getElementById("method-close").click()`);
+      await sleep(150);
+      const ctlShown = await evaluate(`getComputedStyle(document.getElementById("ctl-open")).display !== "none"`);
+      if (ctlShown) {
+        await evaluate(`document.getElementById("ctl-open").click()`);
+        await sleep(200);
+        check(await evaluate(`document.getElementById("ctl-dialog").open`), `${t}: Controls dialog opened`);
+        await measureView(t, "Controls dialog", views);
+        await evaluate(`document.getElementById("ctl-close").click()`);
+        await sleep(150);
+      }
+      check(consoleErrors.length === 0, `${t}: console errors after the tabs and dialogs ${JSON.stringify(consoleErrors).slice(0, 400)}`);
+      check(foreign.length === 0, `${t}: non-self requests after the tabs and dialogs ${JSON.stringify(foreign).slice(0, 400)}`);
       const heroInFold = m.heroTop >= 0 && m.heroBottom <= m.innerHeight;
       const row = {
         viewport: tag,
@@ -222,10 +302,13 @@ try {
         heroInFirstViewport: heroInFold,
         compute: m.compute,
         markers: m.markers,
+        minPointTargetPx: minTargetPx,
+        markersClicked: targets.length - missed.length,
+        views: views.map(({ small, ...v }) => v),
+        viewsMinControlPx: views.length ? Math.min(...views.map((v) => v.minControlPx)) : 0,
         screenshot: shot,
       };
       report.states.push(row);
-      const t = `${tag} ${theme}`;
       check(m.theme === theme, `${t}: data-theme ${m.theme}`);
       check(axe.length === 0, `${t}: axe violations ${JSON.stringify(axe)}`);
       check(m.overflowPx === 0, `${t}: horizontal overflow ${m.overflowPx}px`);
@@ -293,10 +376,12 @@ report.failures = failures;
 report.ok = failures.length === 0;
 fs.writeFileSync(path.join(OUT, "ui-verify.json"), JSON.stringify(report, null, 2) + "\n");
 
-console.log("  state            axe overflow console nonself minCtl  dom  fonts heroTop heroBottom inFold compute");
+console.log("  state            axe overflow console nonself minCtl  dom  fonts heroTop heroBottom inFold compute | views minCtl | markers minHit clicked");
 for (const r of report.states) {
-  console.log(`  ${`${r.viewport} ${r.theme}`.padEnd(16)} ${String(r.axe).padStart(3)} ${String(r.overflowPx).padStart(6)}px ${String(r.consoleErrors).padStart(7)} ${String(r.nonSelfRequests).padStart(7)} ${String(r.minControlPx).padStart(5)}px ${String(r.dom).padStart(4)} ${String(r.families.length).padStart(4)}/3 ${String(r.heroTop).padStart(7)} ${String(r.heroBottom).padStart(10)} ${String(r.heroInFirstViewport).padStart(6)} ${r.compute}`);
+  console.log(`  ${`${r.viewport} ${r.theme}`.padEnd(16)} ${String(r.axe).padStart(3)} ${String(r.overflowPx).padStart(6)}px ${String(r.consoleErrors).padStart(7)} ${String(r.nonSelfRequests).padStart(7)} ${String(r.minControlPx).padStart(5)}px ${String(r.dom).padStart(4)} ${String(r.families.length).padStart(4)}/3 ${String(r.heroTop).padStart(7)} ${String(r.heroBottom).padStart(10)} ${String(r.heroInFirstViewport).padStart(6)} ${r.compute} | ${String(r.views.length).padStart(5)} ${String(r.viewsMinControlPx).padStart(5)}px | ${String(r.markers).padStart(7)} ${String(r.minPointTargetPx).padStart(5)}px ${r.markersClicked}/${r.markers}`);
 }
+const maxDom = Math.max(...report.states.flatMap((r) => [r.dom, ...r.views.map((v) => v.dom ?? 0)]));
+console.log(`  views per state: ${[...new Set(report.states.map((r) => r.views.map((v) => v.view).join(", ")))].join(" | ")}; max DOM ${maxDom}`);
 for (const p of report.plates) {
   console.log(`  ${p.plate}: ${p.texts} texts, min headroom width ${(p.minHeadroomW * 100).toFixed(1)}% height ${(p.minHeadroomH * 100).toFixed(1)}%, fonts ${p.loadedFamilies.length}/3 loaded, ${p.bytes} B`);
 }

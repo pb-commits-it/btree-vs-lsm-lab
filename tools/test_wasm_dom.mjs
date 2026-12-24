@@ -222,7 +222,7 @@ try {
       check(m.overflow === 0, `${tag}: horizontal overflow ${m.overflow}px`);
       check(m.heroTop >= 0 && m.heroBottom <= m.innerHeight, `${tag}: hero chart in first viewport (top ${m.heroTop}, bottom ${m.heroBottom}, innerHeight ${m.innerHeight})`);
       check(m.small.length === 0, `${tag}: controls >= 44px (min ${m.minControl}; small: ${JSON.stringify(m.small)})`);
-      check(m.minPointTarget >= 24, `${tag}: chart point pointer targets >= 24px (${m.minPointTarget})`);
+      check(m.minPointTarget >= 44, `${tag}: chart point pointer targets >= 44px (${m.minPointTarget})`);
       check(m.dom < 1500, `${tag}: DOM elements ${m.dom} < 1500`);
       for (const f of ["IBM Plex Mono", "Instrument Serif", "Inter Tight"]) check(m.fonts.includes(f), `${tag}: font ${f} loaded (${m.fonts.join(", ")})`);
       check(/WAF data-only|WAF incl\. WAL/.test(m.caption) && /n = 4,000 ops/.test(m.caption) && /seed \d+/.test(m.caption), `${tag}: caption has n, preset, seed, WAF footnote`);

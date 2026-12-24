@@ -283,6 +283,11 @@ function clearSvg(svg: SVGSVGElement): void {
 
 // ------------------------------------------------------------------ chart
 
+/** Radius of a marker's invisible pointer target: at least 22 px, i.e. a 44 px circle. */
+export function hitRadius(r: number): number {
+  return Math.max(r + 5, 22);
+}
+
 export class ParetoChart {
   private groups: PointGroup[] = [];
   private order: string[] = [];
@@ -299,11 +304,11 @@ export class ParetoChart {
   ) {
     svg.addEventListener("keydown", (e) => this.onKey(e));
     svg.addEventListener("click", (e) => {
-      const g = this.pointOf(e.target);
+      const g = this.pointAt(e) ?? this.pointOf(e.target);
       if (g) this.select(g.key, true);
     });
     svg.addEventListener("pointerover", (e) => {
-      const g = this.pointOf(e.target);
+      const g = this.pointAt(e) ?? this.pointOf(e.target);
       if (g) this.showTip(g);
     });
     svg.addEventListener("pointerout", (e) => {
@@ -320,6 +325,27 @@ export class ParetoChart {
     svg.addEventListener("focusout", (e) => {
       if (!(e.relatedTarget instanceof Node && svg.contains(e.relatedTarget))) this.restoreTip();
     });
+  }
+
+  /**
+   * The marker a pointer event is aimed at. Every marker has an invisible 44 px hit circle, and
+   * near neighbours' circles overlap, so the marker whose centre is nearest to the pointer (within
+   * its hit radius) wins rather than whichever circle is drawn on top.
+   */
+  private pointAt(e: MouseEvent): PointGroup | null {
+    const ctm = this.svg.getScreenCTM();
+    if (!ctm) return null;
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse());
+    let best: PointGroup | null = null;
+    let bestD = Infinity;
+    for (const g of this.groups) {
+      const d = Math.hypot(g.cx - p.x, g.cy - p.y);
+      if (d <= hitRadius(g.r) && d < bestD) {
+        best = g;
+        bestD = d;
+      }
+    }
+    return best;
   }
 
   private pointOf(t: EventTarget | null): PointGroup | null {
@@ -597,7 +623,7 @@ export class ParetoChart {
         "data-idx": g.members.map((p) => p.index).join(","),
         "data-count": g.members.length,
       });
-      el(node, "circle", { cx: g.cx, cy: g.cy, r: Math.max(g.r + 5, 12.5), class: "pt-hit" });
+      el(node, "circle", { cx: g.cx, cy: g.cy, r: hitRadius(g.r), class: "pt-hit" });
       el(node, "path", { d: shapePath(shape, g.cx, g.cy, g.r + 4.5), class: g.active && hi ? "m-ring" : "pt-ring" });
       const cls = g.active ? `m-active${hi ? " hi" : ""}` : `m-sweep${g.nd3 ? " nd" : ""}${hi ? " hi" : ""}`;
       el(node, "path", { d: shapePath(shape, g.cx, g.cy, g.r), class: cls });
