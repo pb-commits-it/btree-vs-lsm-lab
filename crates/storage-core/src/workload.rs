@@ -26,6 +26,65 @@ pub fn format_key(prefix: u8, id: u32, key_bytes: usize) -> Vec<u8> {
     out
 }
 
+/// Key that no generator ever inserts: [`format_key`] with its last byte replaced by `b'~'`.
+///
+/// Inserted keys are a prefix byte followed only by ASCII digits, so this key is absent from
+/// every trace, yet it sorts between the keys around `id` (inside SSTable key ranges, so LSM
+/// filters are genuinely probed).
+pub fn format_absent_key(prefix: u8, id: u32, key_bytes: usize) -> Vec<u8> {
+    let mut out = format_key(prefix, id, key_bytes);
+    if let Some(last) = out.last_mut() {
+        *last = b'~';
+    }
+    out
+}
+
+/// Operation type drawn from the configured weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    Put,
+    Get,
+    Scan,
+    Delete,
+}
+
+/// Cumulative operation-weight thresholds. Only types with a positive weight can be drawn.
+struct OpMix {
+    /// `(upper_threshold, kind)` for each positively weighted type, in `order`.
+    steps: Vec<(f64, OpKind)>,
+}
+
+impl OpMix {
+    fn new(cfg: &LabConfig, order: [OpKind; 4]) -> Self {
+        let w_sum = cfg.put_weight + cfg.get_weight + cfg.scan_weight + cfg.delete_weight;
+        let mut acc = 0.0;
+        let mut steps = Vec::with_capacity(4);
+        for kind in order {
+            let w = match kind {
+                OpKind::Put => cfg.put_weight,
+                OpKind::Get => cfg.get_weight,
+                OpKind::Scan => cfg.scan_weight,
+                OpKind::Delete => cfg.delete_weight,
+            };
+            acc += w / w_sum;
+            if w > 0.0 {
+                steps.push((acc, kind));
+            }
+        }
+        Self { steps }
+    }
+
+    /// Type for a uniform draw `u` in `[0, 1)`. A draw at or above the last threshold (possible
+    /// only through floating-point rounding) goes to the last positively weighted type.
+    fn pick(&self, u: f64) -> OpKind {
+        self.steps
+            .iter()
+            .find(|&&(t, _)| u < t)
+            .or(self.steps.last())
+            .map_or(OpKind::Put, |&(_, k)| k)
+    }
+}
+
 /// `b'a' + (i % 26)` for every byte value `i` (table lookup instead of a per-byte division).
 const LOWERCASE_OF_BYTE: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -218,8 +277,20 @@ pub fn generate_workload(cfg: &LabConfig) -> Result<Vec<WorkloadOp>, LabError> {
     let mut ops = Vec::with_capacity(total_ops);
 
     if cfg.distribution == KeyDistribution::RollingQueue {
-        // Phase 1: populate contiguous queue [0 .. warmup) into L1/L2 + B+Tree leaves.
-        let warmup = (cfg.warmup_puts as usize).min(total_ops / 2).max(16);
+        // Rolling queue: ids are PUT at the tail (`next_put_id`) and DELETEd from the head
+        // (`next_del_id`); the live queue is `[next_del_id, next_put_id)`.
+        //
+        // * Phase 1 issues exactly `warmup_puts` tail PUTs (validated `<= ops`).
+        // * Phase 2 draws each op type with the configured weights; an op type with weight 0
+        //   is never issued.
+        // * A "missing" GET reads `format_absent_key` (never inserted), so it always misses.
+        //   A present GET reads a uniformly chosen live queue id; when the queue is empty it
+        //   also reads an absent key.
+        // * A DELETE removes the queue head. When the queue is empty it is still a DELETE, of
+        //   an absent key (a blind delete: no contents change, LSMs still write a tombstone).
+        // * A SCAN starts up to 180 ids before the head, inside the deleted prefix, so LSM
+        //   iterators step over tombstones.
+        let warmup = cfg.warmup_puts as usize;
         let mut next_put_id = 0u32;
         let mut next_del_id = 0u32;
 
@@ -230,44 +301,45 @@ pub fn generate_workload(cfg: &LabConfig) -> Result<Vec<WorkloadOp>, LabError> {
             ops.push(WorkloadOp::Put { key, value });
         }
 
-        // Phase 2: interleave fresh tail PUTs (driving flushes & compactions),
-        // head DELETEs (creating tombstones over L1/L2 keys), and head prefix SCANs.
-        let w_sum = cfg.put_weight + cfg.get_weight + cfg.scan_weight + cfg.delete_weight;
-        let p_put = cfg.put_weight / w_sum;
-        let p_get = p_put + cfg.get_weight / w_sum;
-        let p_del = p_get + cfg.delete_weight / w_sum;
-
+        let mix = OpMix::new(
+            cfg,
+            [OpKind::Put, OpKind::Get, OpKind::Delete, OpKind::Scan],
+        );
         for i in warmup..total_ops {
-            let u = rng.next_f64();
-            if u < p_put {
-                let key = format_key(b'k', next_put_id, key_bytes);
-                let value = make_value(&mut rng, i as u32, val_bytes);
-                next_put_id += 1;
-                ops.push(WorkloadOp::Put { key, value });
-            } else if u < p_get {
-                let is_missing = rng.next_f64() < cfg.missing_get_ratio;
-                let key = if is_missing {
-                    let mid = rng.next_range(key_space as u64) as u32;
-                    format_key(b'k', mid * 2 + 1, key_bytes)
-                } else {
-                    let live_span = next_put_id.saturating_sub(next_del_id).max(1);
-                    let id = next_del_id + (rng.next_range(live_span as u64) as u32);
-                    format_key(b'k', id, key_bytes)
-                };
-                ops.push(WorkloadOp::Get { key });
-            } else if u < p_del && next_del_id + 16 < next_put_id {
-                let key = format_key(b'k', next_del_id, key_bytes);
-                next_del_id += 1;
-                ops.push(WorkloadOp::Delete { key });
-            } else {
-                // Scan starting inside the recently deleted queue prefix so LSM walks tombstones.
-                let back = next_del_id.min(180);
-                let start_id = next_del_id.saturating_sub(back);
-                let key = format_key(b'k', start_id, key_bytes);
-                ops.push(WorkloadOp::Scan {
-                    start_key: key,
-                    limit: cfg.scan_limit as usize,
-                });
+            let live_span = next_put_id - next_del_id;
+            match mix.pick(rng.next_f64()) {
+                OpKind::Put => {
+                    let key = format_key(b'k', next_put_id, key_bytes);
+                    let value = make_value(&mut rng, i as u32, val_bytes);
+                    next_put_id += 1;
+                    ops.push(WorkloadOp::Put { key, value });
+                }
+                OpKind::Get => {
+                    let is_missing = rng.next_f64() < cfg.missing_get_ratio;
+                    let id = next_del_id + (rng.next_range(u64::from(live_span.max(1))) as u32);
+                    let key = if is_missing || live_span == 0 {
+                        format_absent_key(b'k', id, key_bytes)
+                    } else {
+                        format_key(b'k', id, key_bytes)
+                    };
+                    ops.push(WorkloadOp::Get { key });
+                }
+                OpKind::Delete => {
+                    let key = if live_span > 0 {
+                        next_del_id += 1;
+                        format_key(b'k', next_del_id - 1, key_bytes)
+                    } else {
+                        format_absent_key(b'k', next_del_id, key_bytes)
+                    };
+                    ops.push(WorkloadOp::Delete { key });
+                }
+                OpKind::Scan => {
+                    let start_id = next_del_id.saturating_sub(next_del_id.min(180));
+                    ops.push(WorkloadOp::Scan {
+                        start_key: format_key(b'k', start_id, key_bytes),
+                        limit: cfg.scan_limit as usize,
+                    });
+                }
             }
         }
         return Ok(ops);
@@ -329,56 +401,71 @@ pub fn generate_workload(cfg: &LabConfig) -> Result<Vec<WorkloadOp>, LabError> {
         });
     }
 
-    let w_sum = cfg.put_weight + cfg.get_weight + cfg.scan_weight + cfg.delete_weight;
-    let p_put = cfg.put_weight / w_sum;
-    let p_get = p_put + cfg.get_weight / w_sum;
-    let p_scan = p_get + cfg.scan_weight / w_sum;
-
+    let mix = OpMix::new(
+        cfg,
+        [OpKind::Put, OpKind::Get, OpKind::Scan, OpKind::Delete],
+    );
     for i in warmup..total_ops {
-        let u = rng.next_f64();
-        if u < p_put || inserted_ids.is_empty() {
-            let id = match cfg.distribution {
-                KeyDistribution::Sequential => {
-                    let v = seq_put_cursor * 2;
-                    seq_put_cursor += 1;
-                    v
-                }
-                _ => pick_existing_or_key(
-                    &mut rng,
-                    cfg.distribution,
-                    &zipf,
-                    key_space,
-                    &inserted_ids,
-                ),
-            };
-            inserted_ids.push(id);
-            ops.push(WorkloadOp::Put {
-                key: format_key(b'k', id, key_bytes),
-                value: make_value(&mut rng, i as u32, val_bytes),
-            });
-        } else if u < p_get {
-            let is_missing = rng.next_f64() < cfg.missing_get_ratio;
-            let id = if is_missing {
-                // Odd IDs are NEVER inserted, yet lie strictly inside [min_key, max_key] of SSTables
-                // so every SSTable's Ribbon/Bloom filter is genuinely probed on negative lookups!
-                (rng.next_range(key_space as u64) as u32) * 2 + 1
-            } else {
-                pick_existing_or_key(&mut rng, cfg.distribution, &zipf, key_space, &inserted_ids)
-            };
-            ops.push(WorkloadOp::Get {
-                key: format_key(b'k', id, key_bytes),
-            });
-        } else if u < p_scan {
-            let start_id = (rng.next_range(key_space as u64) as u32) * 2;
-            ops.push(WorkloadOp::Scan {
-                start_key: format_key(b'k', start_id, key_bytes),
-                limit: cfg.scan_limit as usize,
-            });
-        } else {
-            let pick = inserted_ids[rng.next_range(inserted_ids.len() as u64) as usize];
-            ops.push(WorkloadOp::Delete {
-                key: format_key(b'k', pick, key_bytes),
-            });
+        match mix.pick(rng.next_f64()) {
+            OpKind::Put => {
+                let id = match cfg.distribution {
+                    KeyDistribution::Sequential => {
+                        let v = seq_put_cursor * 2;
+                        seq_put_cursor += 1;
+                        v
+                    }
+                    _ => pick_existing_or_key(
+                        &mut rng,
+                        cfg.distribution,
+                        &zipf,
+                        key_space,
+                        &inserted_ids,
+                    ),
+                };
+                inserted_ids.push(id);
+                ops.push(WorkloadOp::Put {
+                    key: format_key(b'k', id, key_bytes),
+                    value: make_value(&mut rng, i as u32, val_bytes),
+                });
+            }
+            OpKind::Get => {
+                let is_missing = rng.next_f64() < cfg.missing_get_ratio;
+                let id = if is_missing {
+                    // Odd IDs are never inserted, yet lie inside the SSTables' key ranges, so
+                    // every SSTable's filter is genuinely probed on negative lookups.
+                    (rng.next_range(key_space as u64) as u32) * 2 + 1
+                } else {
+                    pick_existing_or_key(
+                        &mut rng,
+                        cfg.distribution,
+                        &zipf,
+                        key_space,
+                        &inserted_ids,
+                    )
+                };
+                ops.push(WorkloadOp::Get {
+                    key: format_key(b'k', id, key_bytes),
+                });
+            }
+            OpKind::Scan => {
+                let start_id = (rng.next_range(key_space as u64) as u32) * 2;
+                ops.push(WorkloadOp::Scan {
+                    start_key: format_key(b'k', start_id, key_bytes),
+                    limit: cfg.scan_limit as usize,
+                });
+            }
+            OpKind::Delete => {
+                // Before any PUT there is nothing to delete: a blind DELETE of an absent
+                // (odd) key, which keeps the op type the weights asked for.
+                let id = if inserted_ids.is_empty() {
+                    (rng.next_range(key_space as u64) as u32) * 2 + 1
+                } else {
+                    inserted_ids[rng.next_range(inserted_ids.len() as u64) as usize]
+                };
+                ops.push(WorkloadOp::Delete {
+                    key: format_key(b'k', id, key_bytes),
+                });
+            }
         }
     }
 
