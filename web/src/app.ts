@@ -2,6 +2,8 @@
 // scorecard, trace, URL and screen-reader announcements in step.
 
 import { LabCallError, LabWasm } from "./wasm_bridge.js";
+import { compileEmbedded } from "./embedded_wasm.js";
+import { Compute } from "./compute.js";
 import { MNAME, PROJ, ParetoChart, fmt, metricName, rafValue, type PointGroup } from "./pareto_svg.js";
 import { drawTrace } from "./trace_svg.js";
 import { Inspectors, TABS, type TabName } from "./inspectors.js";
@@ -81,6 +83,8 @@ const st: State = {
 };
 
 let chart: ParetoChart;
+let compute: Compute | null = null;
+let runSeq = 0;
 let insp: Inspectors | null = null;
 
 function announce(msg: string): void {
@@ -342,26 +346,27 @@ function renderAll(): void {
 // ------------------------------------------------------------------ running
 
 async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean }): Promise<boolean> {
-  const wasm = st.wasm;
-  if (!wasm) return false;
+  if (!st.wasm) return false;
   stopReplay();
   setState(st.bundle ? "busy" : "loading");
   const rs = $("run-status");
   rs.className = "run-status";
   rs.textContent = "running…";
   await nextPaint();
+  const mySeq = ++runSeq;
   let bundle: RunBundle;
   try {
-    const t0 = performance.now();
-    const runRes = wasm.runThree(cfg);
-    const t1 = performance.now();
-    const pareto = wasm.runPareto(cfg);
-    const t2 = performance.now();
-    bundle = { preset, config: cfg, run: runRes, pareto, runMs: t1 - t0, sweepMs: t2 - t1 };
+    if (!compute) throw new LabCallError({ code: "NOT_READY", message: "engines not loaded" });
+    const r = await compute.runBoth(cfg);
+    bundle = { preset, config: cfg, run: r.run, pareto: r.pareto, runMs: r.runMs, sweepMs: r.sweepMs };
+    document.body.setAttribute("data-compute", r.where);
   } catch (e) {
+    if (mySeq !== runSeq) return false;
     showFatal(e);
     return false;
   }
+  // A newer run started while this one was computing: drop this result.
+  if (mySeq !== runSeq) return false;
   st.bundle = bundle;
   st.config = cfg;
   st.preset = preset;
@@ -632,8 +637,10 @@ async function main(): Promise<void> {
   wireControls();
   let wasm: LabWasm;
   try {
-    wasm = await LabWasm.load();
+    const module = await compileEmbedded();
+    wasm = await LabWasm.fromModule(module);
     st.wasm = wasm;
+    compute = new Compute(module, wasm);
     st.presets = wasm.listPresets();
   } catch (e) {
     showFatal(e);

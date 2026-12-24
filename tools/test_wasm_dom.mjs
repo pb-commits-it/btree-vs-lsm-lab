@@ -71,7 +71,7 @@ function nodeLab() {
 }
 const ref = nodeLab();
 
-const OWN_FILE = /^\/(|index\.html|styles\.css|theme\.js|app\.js|favicon\.svg|fonts\/[a-z0-9-]+\.woff2)$/;
+const OWN_FILE = /^\/(|index\.html|styles\.css|theme\.js|app\.js|lab_worker\.js|favicon\.svg|fonts\/[a-z0-9-]+\.woff2)$/;
 
 const server = await startStaticServer(DIST);
 const chrome = await launchChrome();

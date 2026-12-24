@@ -74,6 +74,13 @@ fn claim_c3_ribbon_beats_bloom_by_over_2x_at_10_bpk_same_byte_budget() {
     let bloom_fpr = (bloom_fp as f64) / (probes as f64);
     let ribbon_fpr = (ribbon_fp as f64) / (probes as f64);
     let ratio = bloom_fpr / ribbon_fpr.max(1e-9);
+    println!(
+        "C3: n={n} probes={probes} bpk={bpk}: bloom {bloom_fp} fp ({:.3}%, {} B), ribbon w=64 r=9 {ribbon_fp} fp ({:.3}%, {} B), ratio {ratio:.2}x",
+        bloom_fpr * 100.0,
+        bloom.serialized_bytes(),
+        ribbon_fpr * 100.0,
+        ribbon.serialized_bytes()
+    );
 
     assert!(
         (bloom_fpr - 0.00819).abs() < 0.0015,

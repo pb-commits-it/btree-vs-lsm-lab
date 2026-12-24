@@ -79,6 +79,9 @@ fi
 echo "==> wasm32 build + wasm-opt + size/import gates"
 "${ROOT}/scripts/build_wasm.sh"
 
+echo "==> README plates are up to date with the module (tools/generate_plates.mjs --check)"
+node "${ROOT}/tools/generate_plates.mjs" --check
+
 echo "==> wasm32 headless parity, fuzzing and memory stress"
 node "${ROOT}/tools/test_wasm_headless.mjs"
 
@@ -101,5 +104,8 @@ node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
 
 echo "==> UI: user scenarios (workloads, inspectors, mixer, seed URL, ledger export, method drawer)"
 node "${ROOT}/tools/test_ui_scenarios.mjs" "${ROOT}/web/dist"
+
+echo "==> UI: 12 states (6 sizes x 2 themes) and the README plates (fonts, >= 8% text headroom)"
+node "${ROOT}/tools/verify_ui_cdp.mjs" "${ROOT}/target/ui-verify" "${ROOT}/web/dist"
 
 echo "verify.sh: ALL CHECKS PASSED"

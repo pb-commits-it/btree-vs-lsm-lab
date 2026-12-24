@@ -5,7 +5,6 @@
 // `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message"}}`. The host frees both the
 // input and the response buffer with `dealloc(ptr, len)`; a non-zero return code is a bug.
 
-import wasmBase64 from "virtual:wasm-base64";
 import type { Envelope, FilterProbeResult, KeyProbeResult, LabConfig, LabErrorBody, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
 
 interface LabExports {
@@ -46,13 +45,6 @@ export class LabCallError extends Error {
   }
 }
 
-function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(b64);
-  const out = new Uint8Array(new ArrayBuffer(bin.length));
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 export class LabWasm {
   private readonly x: LabExports;
   private readonly enc = new TextEncoder();
@@ -62,9 +54,9 @@ export class LabWasm {
     this.x = x;
   }
 
-  static async load(): Promise<LabWasm> {
-    const bytes = decodeBase64(wasmBase64);
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+  /** Instantiate a compiled module (zero imports) and check that every entry point exists. */
+  static async fromModule(module: WebAssembly.Module): Promise<LabWasm> {
+    const instance = await WebAssembly.instantiate(module, {});
     const exp = instance.exports as Record<string, unknown>;
     for (const name of REQUIRED) {
       if (!(name in exp)) {

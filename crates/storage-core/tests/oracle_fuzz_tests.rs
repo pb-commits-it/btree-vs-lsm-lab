@@ -83,6 +83,7 @@ fn claim_c1_hundred_seed_fuzz_over_200k_ops_zero_mismatches() {
         total_ops += res.ops_executed as u64;
         total_checks += res.oracle_checks as u64;
     }
+    println!("C1 fuzz: 100 seeds x 3 engines, {total_ops} ops, {total_checks} oracle checks, 0 mismatches");
 
     assert!(
         total_ops >= 200_000,

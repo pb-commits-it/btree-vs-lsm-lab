@@ -2,7 +2,8 @@
 //   1. type-check with tsc (strict, no emit)
 //   2. bundle src/app.ts with esbuild; the optimized ../dist/btree_lsm_lab.wasm is inlined as a
 //      base64 string so the page makes no fetch (CSP connect-src 'none')
-//   3. copy index.html, styles.css, theme.js, favicon.svg and fonts/
+//   3. bundle src/lab_worker.ts (background runs; receives the compiled module from the page)
+//   4. copy index.html, styles.css, theme.js, favicon.svg and fonts/
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -54,6 +55,19 @@ await esbuild.build({
   logLevel: "warning",
 });
 
+// The worker gets the compiled module from the page, so its bundle carries no WASM bytes.
+await esbuild.build({
+  entryPoints: [path.join(WEB, "src", "lab_worker.ts")],
+  outfile: path.join(OUT, "lab_worker.js"),
+  bundle: true,
+  minify: true,
+  format: "iife",
+  target: ["es2022"],
+  legalComments: "none",
+  charset: "utf8",
+  logLevel: "warning",
+});
+
 for (const f of ["index.html", "styles.css", "theme.js", "favicon.svg"]) {
   fs.copyFileSync(path.join(WEB, f), path.join(OUT, f));
 }
@@ -62,7 +76,7 @@ for (const f of fs.readdirSync(path.join(WEB, "fonts"))) {
 }
 
 const sizes = {};
-for (const f of ["app.js", "styles.css", "index.html", "theme.js"]) {
+for (const f of ["app.js", "lab_worker.js", "styles.css", "index.html", "theme.js"]) {
   const b = fs.readFileSync(path.join(OUT, f));
   sizes[f] = { raw: b.length, gzip: zlib.gzipSync(b, { level: 9 }).length };
 }
