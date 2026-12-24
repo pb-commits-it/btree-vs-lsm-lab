@@ -12,7 +12,9 @@
 //! * `lab_*` exports return a packed `u64` `(ptr << 32) | len` describing a UTF-8 JSON buffer
 //!   owned by the host (free it with `dealloc`). Successes are `{"ok":true,"data":...}` and
 //!   failures `{"ok":false,"error":{"code":...,"message":...}}`. A return of `0` means the
-//!   module could not represent the response.
+//!   module could not represent the response or the host already holds the maximum number
+//!   ([`MAX_OUTSTANDING_RESPONSES`]) or bytes ([`MAX_OUTSTANDING_RESPONSE_BYTES`]) of unfreed
+//!   response buffers; such a call does no work and allocates nothing.
 //! * Input ranges passed to `lab_*` exports must lie inside one live tracked buffer; they stay
 //!   owned by the host.
 
@@ -27,6 +29,12 @@ pub const MAX_ALLOC_BYTES: usize = 1 << 20;
 pub const MAX_OUTSTANDING_HOST_BYTES: usize = 2 << 20;
 /// Maximum number of outstanding host `alloc` buffers.
 pub const MAX_OUTSTANDING_HOST_ALLOCS: usize = 64;
+/// Maximum number of response buffers the host may hold without freeing them.
+pub const MAX_OUTSTANDING_RESPONSES: usize = 16;
+/// Maximum total bytes of response buffers the host may hold without freeing them. The largest
+/// valid response (a three-engine run) is about 0.5 MiB; with the 2 MiB host-input cap and the
+/// peak working set of a run this keeps the module well inside its 32 MiB linear memory.
+pub const MAX_OUTSTANDING_RESPONSE_BYTES: usize = 4 << 20;
 
 /// `dealloc` result codes.
 pub const DEALLOC_OK: u32 = 0;
@@ -43,12 +51,16 @@ struct Registry {
     live: BTreeMap<usize, Entry>,
     host_bytes: usize,
     host_count: usize,
+    response_bytes: usize,
+    response_count: usize,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     live: BTreeMap::new(),
     host_bytes: 0,
     host_count: 0,
+    response_bytes: 0,
+    response_count: 0,
 });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -64,8 +76,16 @@ fn register(bytes: Box<[u8]>, host: bool) -> usize {
     if host {
         reg.host_bytes += len;
         reg.host_count += 1;
+    } else {
+        reg.response_bytes += len;
+        reg.response_count += 1;
     }
     ptr
+}
+
+/// `true` when the host already holds [`MAX_OUTSTANDING_RESPONSES`] unfreed responses.
+fn responses_full() -> bool {
+    registry().response_count >= MAX_OUTSTANDING_RESPONSES
 }
 
 fn alloc_impl(len: usize) -> usize {
@@ -99,6 +119,9 @@ fn dealloc_impl(ptr: usize, len: usize) -> u32 {
                 if e.host {
                     reg.host_bytes -= e.len;
                     reg.host_count -= 1;
+                } else {
+                    reg.response_bytes -= e.len;
+                    reg.response_count -= 1;
                 }
                 e
             }
@@ -283,8 +306,17 @@ pub fn encode_url_json(input: Vec<u8>) -> String {
     envelope(parse_config(input).and_then(|c| storage_core::url_codec::encode(&c)))
 }
 
-/// Register a response buffer and pack it as `(ptr << 32) | len` (0 if not representable).
+/// Register a response buffer and pack it as `(ptr << 32) | len`. Returns 0 (and keeps
+/// nothing) if the outstanding-response caps would be exceeded or the pair is not representable.
 fn respond(json: String) -> u64 {
+    {
+        let reg = registry();
+        if reg.response_count >= MAX_OUTSTANDING_RESPONSES
+            || reg.response_bytes + json.len() > MAX_OUTSTANDING_RESPONSE_BYTES
+        {
+            return 0;
+        }
+    }
     let bytes = json.into_bytes().into_boxed_slice();
     let len = bytes.len();
     let ptr = register(bytes, false);
@@ -298,6 +330,9 @@ fn respond(json: String) -> u64 {
 }
 
 fn with_input(ptr: u32, len: u32, f: fn(Vec<u8>) -> String) -> u64 {
+    if responses_full() {
+        return 0;
+    }
     respond(match read_input(ptr as usize, len as usize) {
         Ok(bytes) => f(bytes),
         Err(e) => error_json(&e),
@@ -352,6 +387,9 @@ pub extern "C" fn lab_live_bytes() -> u32 {
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn lab_list_presets() -> u64 {
+    if responses_full() {
+        return 0;
+    }
     respond(list_presets_json())
 }
 
@@ -383,6 +421,9 @@ pub extern "C" fn lab_probe_filter(
     bits_per_key: u32,
     seed: u32,
 ) -> u64 {
+    if responses_full() {
+        return 0;
+    }
     respond(probe_filter_json(n_keys, n_probes, bits_per_key, seed))
 }
 
@@ -399,6 +440,9 @@ pub extern "C" fn lab_probe_key(
     key_ptr: u32,
     key_len: u32,
 ) -> u64 {
+    if responses_full() {
+        return 0;
+    }
     respond(match read_input(key_ptr as usize, key_len as usize) {
         Ok(bytes) => probe_key_json(n_keys, n_probes, bits_per_key, seed, &bytes),
         Err(e) => error_json(&e),

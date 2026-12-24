@@ -4,6 +4,7 @@
 //   * 6/6 preset digests identical to the native x86_64 `lab_hash` oracle
 //   * Pareto / Filter Lab / URL decode happy paths
 //   * bounds + DoS fuzzing expecting structured errors and no traps
+//   * host-input and unfreed-response caps (count and bytes) refuse instead of trapping
 //   * 3 full stress passes: linear memory <= 32 MiB and flat after pass 1, 0 live buffers
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -211,6 +212,43 @@ function fuzzPass(verbose) {
   check(held.length >= 1 && held.length < 32, `outstanding host alloc cap enforced (${held.length} x 1 MiB)`);
   for (const p of held) check(x.dealloc(p, ONE_MIB) === 0, "free hoarded buffer");
   log(`alloc bounds ok (cap ${held.length} MiB outstanding)`);
+
+  // Outstanding-response caps: a host that never frees responses gets 0 (no work, no
+  // allocation) instead of exhausting memory and trapping.
+  const live0 = x.lab_live_allocations();
+  const responses = [];
+  for (let i = 0; i < 64; i++) {
+    const r = noTrap("hoard presets response", () => x.lab_list_presets());
+    if (r === 0n || r === undefined) break;
+    responses.push(unpack(r));
+  }
+  check(responses.length === 16, `outstanding response count capped at 16 (${responses.length})`);
+  check(noTrap("probe at the cap", () => x.lab_probe_filter(10, 10, 10, 1)) === 0n, "lab_probe_filter refused at the response cap");
+  const cfgBytes = enc.encode(JSON.stringify({ ops: 100 }));
+  const cp = x.alloc(cfgBytes.length);
+  new Uint8Array(x.memory.buffer, cp, cfgBytes.length).set(cfgBytes);
+  check(noTrap("run at the cap", () => x.lab_run_three(cp, cfgBytes.length)) === 0n, "lab_run_three refused at the response cap");
+  check(x.lab_live_allocations() === live0 + 17, `refused calls allocate nothing (${x.lab_live_allocations() - live0} live)`);
+  for (const [p, l] of responses) check(x.dealloc(p, l) === 0, "free hoarded response");
+  const after = noTrap("call after freeing", () => take(x.lab_list_presets()));
+  check(after?.ok === true, "calls succeed again once responses are freed");
+  // Byte cap: ~0.5 MiB three-engine responses stop at 4 MiB, before the count cap.
+  const bigCfg = enc.encode(JSON.stringify({ ops: 3000, key_bytes: 64, value_bytes: 1024, key_space: 65536 }));
+  const bp = x.alloc(bigCfg.length);
+  new Uint8Array(x.memory.buffer, bp, bigCfg.length).set(bigCfg);
+  const bigs = [];
+  for (let i = 0; i < 16; i++) {
+    const r = noTrap("hoard run response", () => x.lab_run_three(bp, bigCfg.length));
+    if (r === 0n || r === undefined) break;
+    bigs.push(unpack(r));
+  }
+  const each = bigs[0]?.[1] ?? 0;
+  const total = bigs.reduce((a, [, l]) => a + l, 0);
+  check(bigs.length > 1 && bigs.length < 16 && total <= 4 * ONE_MIB && total + each > 4 * ONE_MIB, `outstanding response bytes capped at 4 MiB (${bigs.length} x ${each} B held)`);
+  for (const [p, l] of bigs) check(x.dealloc(p, l) === 0, "free hoarded run response");
+  check(x.dealloc(bp, bigCfg.length) === 0 && x.dealloc(cp, cfgBytes.length) === 0, "free run inputs");
+  check(x.lab_live_allocations() === live0, `no buffers left after the response-cap test (${x.lab_live_allocations() - live0})`);
+  log(`response caps ok (16 responses, ${bigs.length} x ${each} B under 4 MiB)`);
 
   // Bad pointers into lab_* exports.
   for (const [label, fn] of [["run_three", x.lab_run_three], ["pareto", x.lab_run_pareto], ["decode", x.lab_decode_url]]) {

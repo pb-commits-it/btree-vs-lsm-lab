@@ -3,7 +3,8 @@
 // ABI: the host copies UTF-8 input into a buffer from `alloc(len)`, calls an entry point with
 // (ptr, len) and gets back a packed u64 `(ptr << 32) | len` pointing at a JSON envelope
 // `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message"}}`. The host frees both the
-// input and the response buffer with `dealloc(ptr, len)`; a non-zero return code is a bug.
+// input and the response buffer with `dealloc(ptr, len)`; a non-zero return code is a bug. The
+// module returns 0 instead of a response while 16 responses (or 4 MiB of them) are unfreed.
 
 import type { Envelope, FilterProbeResult, KeyProbeResult, LabConfig, LabErrorBody, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
 
@@ -73,7 +74,7 @@ export class LabWasm {
 
   /** Read, free and parse a response buffer. The buffer is freed even if parsing fails. */
   private take<T>(packed: bigint): T {
-    if (packed === 0n) throw new LabCallError({ code: "ABI_NULL_RESPONSE", message: "module returned no response" });
+    if (packed === 0n) throw new LabCallError({ code: "ABI_NULL_RESPONSE", message: "module returned no response (too many unfreed responses, or not representable)" });
     const ptr = Number(packed >> 32n);
     const len = Number(packed & 0xffffffffn);
     let text: string;
