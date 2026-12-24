@@ -276,6 +276,12 @@ body[data-state="busy"] .chart-wrap svg { opacity: 0.6; }
   .plate-side { padding-left: 0; border-top: 1px solid var(--rule); }
   .sec { grid-template-columns: minmax(0, 1fr); }
 }
+@media (min-width: 761px) and (max-width: 1180px) {
+  /* Stacked plate: scorecard and trace side by side under the chart. */
+  .plate-side { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 28px; align-items: stretch; }
+  .plate-side .spark-box { margin-top: 0; padding-top: 0; border-top: 0; }
+  .plate-side .spark-wrap { min-height: 200px; }
+}
 @media (max-width: 760px) {
   .shell { padding: 0 14px; }
   .tb-opt, .nav a { display: none; }
