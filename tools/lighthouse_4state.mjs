@@ -26,6 +26,11 @@ const OUT = path.resolve(process.argv[2]);
 const DIST = path.join(ROOT, "web", "dist");
 const STATES = ["desktop-light", "desktop-dark", "mobile-light", "mobile-dark"];
 fs.mkdirSync(OUT, { recursive: true });
+// Output paths are recorded relative to the repository; anything outside it as "<out-dir>".
+const repoRelative = (p) => {
+  const r = path.relative(ROOT, p).split(path.sep).join("/");
+  return r.startsWith("..") || path.isAbsolute(r) ? "<out-dir>" : r;
+};
 
 const chrome = findChrome();
 const git = (args) => execFileSync("git", ["-C", ROOT, ...args], { encoding: "utf8" }).trim();
@@ -95,7 +100,7 @@ const ok = results.length === STATES.length && results.every((r) => r.performanc
 const summary = {
   schema: "btree-vs-lsm-lab/lighthouse/v1",
   recorded_at_utc: new Date().toISOString(),
-  command: `node tools/lighthouse_4state.mjs ${path.relative(ROOT, OUT).split(path.sep).join("/")}`,
+  command: `node tools/lighthouse_4state.mjs ${repoRelative(OUT)}`,
   lighthouse: `lighthouse@${LH_VERSION} --only-categories=performance,accessibility,best-practices --chrome-flags="--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage" --max-wait-for-load=90000 [--preset=desktop]`,
   served: "web/dist over http://127.0.0.1:<port> with brotli (tools/cdp_helper.mjs startStaticServer)",
   git: { sha: git(["rev-parse", "HEAD"]), tree: git(["rev-parse", "HEAD^{tree}"]), dirty: git(["status", "--porcelain"]) !== "" },

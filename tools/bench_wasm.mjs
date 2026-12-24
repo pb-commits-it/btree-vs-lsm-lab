@@ -16,7 +16,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync } from "node:fs";
 import os from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -26,6 +26,12 @@ if (!outPath) {
   console.error("usage: node tools/bench_wasm.mjs <output.json>");
   process.exit(2);
 }
+
+// Output paths are recorded relative to the repository; anything outside it as "<output.json>".
+const repoRelative = (p) => {
+  const r = relative(ROOT, p).split("\\").join("/");
+  return r.startsWith("..") || isAbsolute(r) ? "<output.json>" : r;
+};
 
 const N_COLD = Number(process.env.BENCH_N_COLD || 40);
 const N_INSTANTIATE = Number(process.env.BENCH_N_INSTANTIATE || 40);
@@ -200,7 +206,7 @@ const perPreset = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k
 const result = {
   schema: "btree-vs-lsm-lab/bench/v1",
   timestamp_utc: new Date().toISOString(),
-  command: `node tools/bench_wasm.mjs ${relative(ROOT, resolve(outPath)).split("\\").join("/")}`,
+  command: `node tools/bench_wasm.mjs ${repoRelative(resolve(outPath))}`,
   git: gitInfo(),
   wasm: { path: "dist/btree_lsm_lab.wasm", bytes: statSync(WASM).size },
   host: {
@@ -263,4 +269,4 @@ for (const [name, s] of Object.entries(m)) {
   );
 }
 console.log(`targets met: ${JSON.stringify(result.targets_met)}`);
-console.log(`wrote ${relative(ROOT, resolve(outPath))}`);
+console.log(`wrote ${resolve(outPath)}`);
