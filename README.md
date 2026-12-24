@@ -27,7 +27,9 @@ URL options: `?preset=<slug>`, `?theme=light|dark` (otherwise the system setting
 
 All numbers below come from runs on one machine: AMD Ryzen 7 9700X, 16 threads, Node v24.8.0, Chrome 159. The machine was shared with other work, so the 1-minute load average is given with each timing. GPU: not measured.
 
-Every number was measured on the tree of the parent of the commit that added them (git tree `02bf9a26b1e33fabee2491c33ae6b85495d0dbfd`). The timing and Lighthouse results are committed as JSON in [`bench/`](bench/): `bench/bench_wasm.json` and `bench/lighthouse-summary.json` record the command, the git commit and tree hash, the CPU model, the thread count and the load averages.
+The timing and Lighthouse numbers were measured on commit `4dec37c6962f153121e97de7b548b98d4d45a9c0` (git tree `78ad87415fa5b53a2d57430f8a86cab4c3aca17c`), the parent of the commit that added them; the other numbers come from `scripts/verify.sh` and the tests on the commit that added them, whose code, build inputs and tools are those of that parent. The timing and Lighthouse results are committed as JSON in [`bench/`](bench/): `bench/bench_wasm.json` and `bench/lighthouse-summary.json` record the command, the git commit and tree hash, the CPU model, the thread count and the load averages.
+
+The build outputs are not in git, so the reports also name the bytes measured. Both tools rebuild from the working tree before measuring. `bench_wasm.json` records the SHA-256 of `dist/btree_lsm_lab.wasm` (`530e5933d3c9032344d69497767d986ea4ef0e7999de522664209b1c8bc4e490`, 296,075 B); `lighthouse-summary.json` records the SHA-256 of each of the 16 files served from `web/dist` and a manifest hash over them (`6cafd38c0ca8f47afb5e0083a5a4fb03a9784423ef5b6d75a4b0196bd89bee92`, the SHA-256 of `sha256sum`-style lines sorted by path). Both record the build commands and the versions of rustc (1.100.1), wasm-opt (123), Node, esbuild and TypeScript, and hash the files again after the run. With the recorded tool versions the build is reproducible on this machine: `node tools/check_artifacts.mjs --clean-build` exports the measured commit with `git archive` into an empty directory, builds it there with a fresh cargo target directory and `npm ci`, and got the recorded module hash and all 16 served-file hashes. `scripts/verify.sh` runs the same comparison against its own build; when the build inputs or tool versions differ from the measured commit's, it reports the results as stale instead of comparing.
 
 ### C1: every read checked against a reference map
 
@@ -92,19 +94,19 @@ Over three back-to-back stress passes the module's memory stayed at 18.38 MiB (c
 
 ### C5: size and CPU time
 
-`node tools/bench_wasm.mjs bench/bench_wasm.json`, load average 25.3 at the start and 25.1 at the end. The cold rows start a fresh `node` process for every sample, so no compiled code is reused, and discard no samples; the other rows reuse one instance and discard 3 warmup runs.
+`node tools/bench_wasm.mjs target/bench-first/bench_wasm.json` (the file was then copied to `bench/`), load average 27.5 at the start and 26.5 at the end; no window with a 1-minute load below 8 came up in the following 20 minutes. The cold rows start a fresh `node` process for every sample, so no compiled code is reused, and discard no samples; the other rows reuse one instance and discard 3 warmup runs.
 
 | Measure | n | p50 | p95 | Target | Met |
 |---|---:|---:|---:|---|---|
-| `dist/btree_lsm_lab.wasm` | – | 295,812 B (132,223 B gzip) | – | ≤ 320 KiB, 0 imports | yes |
-| Cold start: compile + instantiate, fresh process | 40 | 1.39 ms | 4.28 ms | p50 < 10 ms | yes |
-| First three-engine run in that fresh process | 40 | 40.58 ms | 59.48 ms | – | – |
-| Three engines, 4,000-op preset | 60 | 16.25 ms | 35.33 ms | p50 < 15 ms, p95 < 35 ms | no |
-| 13-config sweep plus 3 active | 30 | 42.97 ms | 103.60 ms | p50 < 45 ms, p95 < 90 ms | p50 yes, p95 no |
+| `dist/btree_lsm_lab.wasm` | – | 296,075 B (132,315 B gzip) | – | ≤ 320 KiB, 0 imports | yes |
+| Cold start: compile + instantiate, fresh process | 40 | 0.79 ms | 3.93 ms | p50 < 10 ms | yes |
+| First three-engine run in that fresh process | 40 | 26.51 ms | 36.21 ms | – | – |
+| Three engines, 4,000-op preset | 60 | 9.51 ms | 21.35 ms | p50 < 15 ms, p95 < 35 ms | yes |
+| 13-config sweep plus 3 active | 30 | 23.02 ms | 73.41 ms | p50 < 45 ms, p95 < 90 ms | yes |
 
-V8 compiles WebAssembly functions lazily, so the compile + instantiate row is small and the first run in a fresh process pays for compiling the functions it calls; that first run is reported without a target. At this load the run misses the three-engine p50 (16.25 ms against 15 ms), the three-engine p95 (35.33 ms against 35 ms) and the sweep p95 (103.60 ms against 90 ms); process CPU time, recorded alongside, was 15.81 ms p50 / 30.28 ms p95 for three engines and 34.86 ms p50 / 94.68 ms p95 for the sweep. Wall time on a shared machine tracks the load. GPU: not measured.
+V8 compiles WebAssembly functions lazily, so the compile + instantiate row is small and the first run in a fresh process pays for compiling the functions it calls; that first run is reported without a target. This run met all five targets; process CPU time, recorded alongside, was 9.88 ms p50 / 21.64 ms p95 for three engines and 23.02 ms p50 / 74.11 ms p95 for the sweep. Wall time on a shared machine tracks the load. GPU: not measured.
 
-Page bundle: `app.js` 461,767 B (197,446 B gzip, module included), `lab_worker.js` 2,682 B, `styles.css` 36,880 B, `index.html` 25,904 B, eight WOFF2 files 155,592 B.
+Page bundle: `app.js` 462,119 B (197,482 B gzip, module included), `lab_worker.js` 2,682 B, `styles.css` 36,880 B, `index.html` 25,904 B, eight WOFF2 files 155,592 B.
 
 ### Browser checks
 
@@ -121,14 +123,16 @@ The hero chart is inside the first viewport at every size: at 1440×900 it ends 
 
 The same tool opens both plates. All three embedded font families load, and the tightest of the 169 text elements still has 8.5% spare width and 9.7% spare height inside its box. The same check passed inside a clean `ubuntu:24.04` container whose only system fonts were DejaVu, on the measured tree.
 
-`node tools/lighthouse_4state.mjs <out-dir>` (Lighthouse 13.9.1, `--only-categories=performance,accessibility,best-practices`, `--preset=desktop` for the desktop rows; served with brotli from the local static server in `tools/cdp_helper.mjs`), load average 32 to 34:
+`node tools/lighthouse_4state.mjs target/lh-first` (Lighthouse 13.9.1, `--only-categories=performance,accessibility,best-practices`, `--preset=desktop` for the desktop rows; served with brotli from the local static server in `tools/cdp_helper.mjs`), right after the timing run, 1-minute load average 26.5 falling to 21.3:
 
 | Form | Theme | Performance | Accessibility | Best practices | LCP | TBT | CLS |
 |---|---|---:|---:|---:|---:|---:|---:|
-| desktop | light | 0.99 | 1.00 | 1.00 | 0.7 s | 60 ms | 0.000 |
-| desktop | dark | 1.00 | 1.00 | 1.00 | 0.7 s | 0 ms | 0.000 |
-| mobile | light | 0.98 | 1.00 | 1.00 | 1.9 s | 10 ms | 0.001 |
-| mobile | dark | 1.00 | 1.00 | 1.00 | 0.9 s | 0 ms | 0.001 |
+| desktop | light | 1.00 | 1.00 | 1.00 | 0.7 s | 0 ms | 0.000 |
+| desktop | dark | 0.69 | 1.00 | 1.00 | 0.7 s | 2,100 ms | 0.000 |
+| mobile | light | 0.86 | 1.00 | 1.00 | 1.9 s | 490 ms | 0.000 |
+| mobile | dark | 1.00 | 1.00 | 1.00 | 0.9 s | 0 ms | 0.001 |
+
+Two of the four states miss the performance target of 0.95 (the summary records `"ok": false`): desktop dark, with 2,100 ms of total blocking time, and mobile light, with 490 ms. Accessibility and best practices are 1.00 in all four.
 
 ## Reproduce
 
@@ -140,6 +144,7 @@ scripts/build_wasm.sh && node tools/test_wasm_headless.mjs              # C4 par
 node tools/bench_wasm.mjs bench/bench_wasm.json                         # C5 (records commit, tree, CPU and load)
 npm --prefix web run build && node tools/verify_ui_cdp.mjs target/ui-verify   # 12 states, their tabs and dialogs, the plates
 node tools/lighthouse_4state.mjs target/lighthouse                      # Lighthouse, 4 states (npx lighthouse@13.9.1)
+node tools/check_artifacts.mjs --clean-build                            # rebuild the measured commit; compare hashes
 node tools/generate_plates.mjs                                          # redraw assets/*.svg from the module
 ```
 
