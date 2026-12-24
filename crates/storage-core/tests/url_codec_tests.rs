@@ -56,7 +56,7 @@ fn random_valid_config(rng: &mut SplitMix64) -> LabConfig {
         preset_slug: ["custom", "custom mix/é+&=", "random-write-heavy"]
             [rng.next_range(3) as usize]
             .to_string(),
-        seed: rng.next_u64(),
+        seed: rng.next_u64() & storage_core::model::MAX_SEED,
         ops,
         key_space: r(rng, 16, 65_536) as u32,
         key_bytes,

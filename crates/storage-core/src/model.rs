@@ -11,6 +11,11 @@ pub const PAGE_SIZE: usize = 4096;
 /// maximum `ops = 12,000` at the default 16 B keys / 256 B values.
 pub const MAX_TRACE_PAYLOAD_BYTES: u64 = 3_276_800;
 
+/// Largest accepted seed: `2^53 - 1`, the largest integer a JSON number (an IEEE-754 double,
+/// as parsed by browsers) holds exactly. Larger seeds are rejected rather than rounded, so a
+/// seed always survives the URL -> JSON -> run round trip unchanged.
+pub const MAX_SEED: u64 = (1 << 53) - 1;
+
 /// Storage engine variant under comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +185,12 @@ impl std::error::Error for LabError {}
 impl LabConfig {
     /// Validate every numeric and structural cap to prevent DoS or invalid engine states.
     pub fn validate(&self) -> Result<(), LabError> {
+        if self.seed > MAX_SEED {
+            return Err(LabError::invalid(
+                "INVALID_SEED",
+                format!("seed must be in 0..={MAX_SEED} (2^53 - 1)"),
+            ));
+        }
         if !(100..=12_000).contains(&self.ops) {
             return Err(LabError::invalid(
                 "INVALID_OPS",

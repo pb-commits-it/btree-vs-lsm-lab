@@ -480,6 +480,14 @@ mod tests {
             "URL_UNKNOWN_KEY"
         ));
         assert!(is_err_code(
+            &run_three_json(b"{\"seed\":9007199254740992}".to_vec()),
+            "INVALID_SEED"
+        ));
+        assert!(is_err_code(
+            &decode_url_json(b"v=1&s=18446744073709551615".to_vec()),
+            "INVALID_SEED"
+        ));
+        assert!(is_err_code(
             &probe_filter_json(0, 10, 10, 1),
             "INVALID_PROBE_KEYS"
         ));

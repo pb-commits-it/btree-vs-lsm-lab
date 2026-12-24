@@ -103,7 +103,7 @@ interface SelField {
 type Field = NumField | SelField;
 
 const FIELDS: readonly Field[] = [
-  { type: "num", key: "seed", label: "Seed", unit: "", min: 0, max: 4294967295, step: 1, slider: false, set: "work" },
+  { type: "num", key: "seed", label: "Seed", unit: "", min: 0, max: 9007199254740991, step: 1, slider: false, set: "work" },
   { type: "num", key: "ops", label: "Operations", unit: "ops", min: 100, max: 12000, step: 100, slider: true, set: "work" },
   { type: "num", key: "key_space", label: "Key space", unit: "keys", min: 16, max: 65536, step: 16, slider: true, set: "work" },
   { type: "sel", key: "distribution", label: "Key distribution", options: [["uniform", "Uniform"], ["zipfian", "Zipfian"], ["sequential", "Sequential"], ["rolling_queue", "Rolling queue"]], set: "work" },

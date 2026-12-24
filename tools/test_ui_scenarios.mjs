@@ -9,6 +9,7 @@
 //   * filter lab: 13-point FPR sweep, single-key probe (present, false positive, rejected key)
 //   * mixer: a custom run changes the result, the copied seed URL reloads to the same digest
 //     (clipboard and fallback field), and a rejected value shows a structured error
+//   * seeds: 2^53 - 1 runs and re-encodes exactly; URL and mixer seeds above it are rejected
 //   * ledger: engine filter, paging, Export JSON produces valid JSON with the same digest
 //   * method drawer: dialog focus handling, WAL switch re-runs and flips the chart footnote
 //   * at 1440x900 and 390x844 in both themes, with each tab open and with the drawer open:
@@ -451,6 +452,29 @@ try {
   const rs = await evaluate(`({ sel: document.getElementById("preset").value, ops: document.getElementById("mx-ops").value, f: document.getElementById("mx-filter_kind").value })`);
   check(rDigest === cDigest, `reloading the seed URL reproduces the digest (${rDigest?.slice(0, 16)} == ${cDigest?.slice(0, 16)})`);
   check(rs.sel === "custom" && rs.ops === "3000" && rs.f === "bloom", `reloaded page restores the mix in the form (${JSON.stringify(rs)})`);
+
+  // --- seeds: 2^53 - 1 round-trips exactly; larger seeds are rejected, never rounded
+  const MAX_SEED = "9007199254740991";
+  await navigate(seedUrl.replace(/&s=\d+&/, `&s=${MAX_SEED}&`), "seed 2^53 - 1");
+  const wantMax = ref.run({ ...custom, seed: Number(MAX_SEED) }).digest_sha256;
+  await openTab("mixer");
+  await evaluate(`document.getElementById("mx-copy").click()`);
+  await sleep(150);
+  const sm = await evaluate(`({ seed: document.getElementById("mx-seed").value, notice: document.getElementById("notice").hidden, url: document.getElementById("mx-url").value, dig: document.getElementById("mx-digest").textContent })`);
+  const dMax = await digest();
+  check(sm.seed === MAX_SEED && sm.notice && dMax === wantMax && sm.url.includes(`&s=${MAX_SEED}&`) && sm.dig.includes(`seed ${MAX_SEED}`), `seed 2^53 - 1 runs, shows and re-encodes exactly (${sm.seed}; ${dMax?.slice(0, 16)} == ${wantMax.slice(0, 16)})`);
+  for (const big of ["9007199254740992", "9007199254740993", "18446744073709551615"]) {
+    await navigate(seedUrl.replace(/&s=\d+&/, `&s=${big}&`), `seed ${big}`);
+    const sn = await evaluate(`({ hidden: document.getElementById("notice").hidden, text: document.getElementById("notice").textContent, preset: document.body.getAttribute("data-preset"), d: document.body.getAttribute("data-digest") })`);
+    check(!sn.hidden && /^INVALID_SEED · /.test(sn.text) && /2\^53 - 1/.test(sn.text) && sn.d === native.get(sn.preset), `URL seed ${big} is rejected with a structured error, not rounded (${sn.text.slice(0, 90)})`);
+  }
+  await openTab("mixer");
+  await setField("mx-seed", "9007199254740993");
+  const dBefore = await digest();
+  await evaluate(`document.getElementById("mx-run").click()`);
+  await sleep(150);
+  const se = await evaluate(`({ code: document.body.getAttribute("data-mix-error"), text: document.getElementById("mx-err").textContent, inv: document.getElementById("mx-seed").getAttribute("aria-invalid"), d: document.body.getAttribute("data-digest") })`);
+  check(se.code === "INVALID_SEED" && /Seed/.test(se.text) && se.inv === "true" && se.d === dBefore, `mixer seed 9007199254740993 is rejected with a structured error and nothing ran (${se.text.slice(0, 90)})`);
 
   // --- ledger
   await open(1440, 900, "light");
