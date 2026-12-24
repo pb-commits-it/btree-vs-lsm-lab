@@ -106,7 +106,7 @@ Over three back-to-back stress passes the module's memory stayed at 18.38 MiB (c
 
 V8 compiles WebAssembly functions lazily, so the compile + instantiate row is small and the first run in a fresh process pays for compiling the functions it calls; that first run is reported without a target. This run, on a machine with a 1-minute load above 21 on 16 threads, met the cold-start target and missed the four wall-time targets for the runs; process CPU time, recorded alongside, was 16.57 ms p50 / 32.25 ms p95 for three engines and 33.33 ms p50 / 92.98 ms p95 for the sweep, so the other work slowed the module itself, not only the wall clock. Wall time on a shared machine tracks the load. The module measured is byte-identical (same SHA-256) to the one measured on commit `62dec088fa63a68595cacaad2cbff415b2bef7de` at a 1-minute load of 12.0, which met all five targets: 0.84 ms cold start, 8.24 ms p50 / 15.90 ms p95 for three engines and 19.64 ms p50 / 51.13 ms p95 for the sweep (`bench/bench_wasm.json` in that commit). GPU: not measured.
 
-Page bundle: `app.js` 68,407 B (24,426 B gzip; no module bytes), `lab_worker.js` 398,072 B (174,159 B gzip; the module as base64 plus the worker code), `lab_page.js` 397,680 B (loaded only by a `file://` page), `theme.js` 3,093 B, `styles.css` 37,587 B, `index.html` 25,904 B, eight WOFF2 files 155,592 B.
+Page bundle: `app.js` 68,407 B (24,426 B gzip; no module bytes), `lab_worker.js` 398,072 B (174,159 B gzip; the module as base64 plus the worker code), `lab_page.js` 397,680 B (loaded only when no worker is available: a `file://` page, or after the worker fails), `theme.js` 3,093 B, `styles.css` 37,587 B, `index.html` 25,904 B, eight WOFF2 files 155,592 B.
 
 ### Browser checks
 

@@ -106,16 +106,19 @@ const pageLab = {
   encodeUrl: async () => (pageLab.calls++, "q=page"),
   probeFilter: async () => (pageLab.calls++, { where: "page" }),
   probeKey: async () => (pageLab.calls++, { where: "page" }),
-  runBoth: async () => (pageLab.calls++, { run: { digest_sha256: "d" }, pareto: { points: [] }, runMs: 1, sweepMs: 1, where: "page" }),
+  lastRunArg: null,
+  runBoth: async (cfg) => (pageLab.calls++, (pageLab.lastRunArg = cfg), { run: { digest_sha256: "d" }, pareto: { points: [] }, runMs: 1, sweepMs: 1, where: "page" }),
 };
 
 const doc = {
   pageLoads: 0,
   pageLoadFails: false,
+  pageLoadStalls: false,
   createElement: () => ({}),
   head: {
     appendChild(s) {
       doc.pageLoads += 1;
+      if (doc.pageLoadStalls) return; // neither load nor error ever fires
       setTimeout(() => {
         if (doc.pageLoadFails) return s.onerror?.();
         globalThis.bvlPageLab = { open: async () => pageLab };
@@ -133,19 +136,22 @@ function reset() {
   pageLab.calls = 0;
   doc.pageLoads = 0;
   doc.pageLoadFails = false;
+  doc.pageLoadStalls = false;
+  pageLab.lastRunArg = null;
   delete globalThis.bvlPageLab;
 }
 
 /** openLab with short bounds; returns { lab, worker, fallbacks }. */
-async function start({ ready = "ok", startupMs = 200, requestMs = 300 } = {}) {
+async function start({ ready = "ok", startupMs = 200, requestMs = 300, pageLoadMs = 300, stall = false } = {}) {
   reset();
+  doc.pageLoadStalls = stall;
   const fallbacks = [];
-  const opening = client.openLab({ startupMs, requestMs, onFallback: (reason, detail) => fallbacks.push({ reason, detail }) });
+  const opening = client.openLab({ startupMs, requestMs, pageLoadMs, onFallback: (reason, detail) => fallbacks.push({ reason, detail }) });
   const worker = FakeWorker.last;
   if (worker && ready === "ok") setTimeout(() => worker.ready(true), 1);
   if (worker && ready === "failed") setTimeout(() => worker.ready(false), 1);
   if (worker && ready === "error") setTimeout(() => worker.raise("worker script failed"), 1);
-  const r = await within(opening, startupMs + 1000);
+  const r = await within(opening, startupMs + pageLoadMs + 1000);
   return { r, lab: r.value, worker, fallbacks };
 }
 
@@ -243,6 +249,41 @@ test("page bundle cannot load after a failure: requests reject, none hang", asyn
   check(ra.state === "rejected" && ra.error.code === "LOAD_FAILED", `in-flight request rejects with a structured error (${ra.state} ${ra.error?.code})`);
   const rb = await within(lab.listPresets(), 500);
   check(rb.state === "rejected" && rb.error.code === "LOAD_FAILED", `later request rejects (${rb.state} ${rb.error?.code})`);
+});
+
+test("silent worker and a page bundle that never loads: openLab rejects at the bound", async () => {
+  const t0 = Date.now();
+  const { r } = await start({ ready: "never", startupMs: 100, pageLoadMs: 150, stall: true });
+  check(r.state === "rejected" && r.error.code === "LOAD_FAILED", `openLab rejects instead of hanging (${r.state} ${r.error?.code})`);
+  check(Date.now() - t0 >= 240, "waited for the startup and page-load bounds");
+});
+
+test("stalled page bundle after a worker failure: request rejects, a later call retries the load", async () => {
+  const { lab, worker } = await start({ pageLoadMs: 120 });
+  doc.pageLoadStalls = true;
+  worker.mode = "silent";
+  const a = lab.runBoth({ preset_slug: "p" });
+  await sleep(5);
+  worker.raise("boom");
+  const ra = await within(a, 1000);
+  check(ra.state === "rejected" && ra.error.code === "LOAD_FAILED", `in-flight request rejects at the bound (${ra.state} ${ra.error?.code})`);
+  doc.pageLoadStalls = false;
+  const rb = await within(lab.listPresets(), 1000);
+  check(rb.state === "resolved" && rb.value[0].where === "page", `a later call loads the bundle again and succeeds (${JSON.stringify(rb)})`);
+  check(doc.pageLoads === 2, `page bundle load attempted twice (${doc.pageLoads})`);
+});
+
+test("a repeated request uses the arguments as first sent", async () => {
+  const { lab, worker } = await start();
+  worker.mode = "silent";
+  const cfg = { preset_slug: "p", seed: 1 };
+  const a = lab.runBoth(cfg);
+  cfg.seed = 2;
+  await sleep(5);
+  worker.raise("boom");
+  const ra = await within(a, 500);
+  check(ra.state === "resolved" && pageLab.lastRunArg?.seed === 1, `page thread ran seed 1, not the mutated 2 (${JSON.stringify(pageLab.lastRunArg)})`);
+  check(worker.posted.some((m) => m.config?.seed === 1 || JSON.stringify(m).includes('"seed":1')), "worker was sent seed 1");
 });
 
 for (const c of cases) {

@@ -18,6 +18,8 @@ type Body<R> = R extends unknown ? Omit<R, "id"> : never;
 export const STARTUP_MS = 10000;
 /** Longest wait for any one reply from a ready worker before it is given up as hung. */
 export const REQUEST_MS = 30000;
+/** Longest wait for lab_page.js to load and open its engines; a stalled load then fails. */
+export const PAGE_LOAD_MS = 20000;
 /** Error code for requests the worker can no longer answer; the client repeats them on the page. */
 export const WORKER_FAILED = "WORKER_FAILED";
 
@@ -29,6 +31,7 @@ export interface OpenLabOptions {
   onFallback?: (reason: FallbackReason, detail: string) => void;
   startupMs?: number;
   requestMs?: number;
+  pageLoadMs?: number;
 }
 
 interface Waiting {
@@ -162,9 +165,10 @@ function startWorker(startupMs: number): Promise<Started> {
   });
 }
 
-/** Insert lab_page.js (same origin, so CSP script-src 'self' allows it) and open it. */
-function openPageLab(): Promise<Lab> {
-  return new Promise<PageLabEntry>((resolve, reject) => {
+/** Insert lab_page.js (same origin, so CSP script-src 'self' allows it) and open it, within
+ * `pageLoadMs`: a load that neither completes nor fails in time is rejected, never left pending. */
+function openPageLab(pageLoadMs: number): Promise<Lab> {
+  const opened = new Promise<PageLabEntry>((resolve, reject) => {
     const s = document.createElement("script");
     s.src = "./lab_page.js";
     s.async = true;
@@ -176,6 +180,14 @@ function openPageLab(): Promise<Lab> {
     s.onerror = () => reject(new LabCallError({ code: "LOAD_FAILED", message: "lab_page.js could not be loaded" }));
     document.head.appendChild(s);
   }).then((entry) => entry.open());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new LabCallError({ code: "LOAD_FAILED", message: `lab_page.js did not load within ${pageLoadMs / 1000} s` })),
+      pageLoadMs,
+    );
+  });
+  return Promise.race([opened, deadline]).finally(() => clearTimeout(timer));
 }
 
 const workerFailed = (e: unknown) => e instanceof LabCallError && e.code === WORKER_FAILED;
@@ -184,6 +196,8 @@ const workerFailed = (e: unknown) => e instanceof LabCallError && e.code === WOR
 class FailoverLab implements Lab {
   private worker: WorkerLab | null = null;
   private page: Promise<Lab> | null = null;
+
+  constructor(private readonly pageLoadMs: number) {}
 
   get where(): "worker" | "page" {
     return this.worker?.usable ? "worker" : "page";
@@ -194,7 +208,14 @@ class FailoverLab implements Lab {
   }
 
   pageLab(): Promise<Lab> {
-    if (!this.page) this.page = openPageLab();
+    if (!this.page) {
+      const p = openPageLab(this.pageLoadMs);
+      this.page = p;
+      // A failed or stalled load is not cached: the next call tries the bundle again.
+      p.catch(() => {
+        if (this.page === p) this.page = null;
+      });
+    }
     return this.page;
   }
 
@@ -217,7 +238,9 @@ class FailoverLab implements Lab {
     return this.use((l) => l.decodeUrl(query));
   }
   encodeUrl(config: LabConfig): Promise<string> {
-    return this.use((l) => l.encodeUrl(config));
+    // Snapshot once so a repeat on the page thread uses exactly the arguments first sent.
+    const snap = structuredClone(config);
+    return this.use((l) => l.encodeUrl(structuredClone(snap)));
   }
   probeFilter(n: number, q: number, bpk: number, seed: number): Promise<FilterProbeResult> {
     return this.use((l) => l.probeFilter(n, q, bpk, seed));
@@ -226,12 +249,13 @@ class FailoverLab implements Lab {
     return this.use((l) => l.probeKey(n, q, bpk, seed, key));
   }
   runBoth(config: LabConfig): Promise<ComputeResult> {
-    return this.use((l) => l.runBoth(config));
+    const snap = structuredClone(config);
+    return this.use((l) => l.runBoth(structuredClone(snap)));
   }
 }
 
 export async function openLab(opts: OpenLabOptions = {}): Promise<Lab> {
-  const lab = new FailoverLab();
+  const lab = new FailoverLab(opts.pageLoadMs ?? PAGE_LOAD_MS);
   const started = await startWorker(opts.startupMs ?? STARTUP_MS);
   if (started && "worker" in started) {
     lab.attach(
