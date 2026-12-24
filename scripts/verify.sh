@@ -103,6 +103,9 @@ env -u NODE_ENV npm --prefix "${ROOT}/web" run typecheck
 echo "==> UI: build web/dist (WASM embedded in app.js)"
 env -u NODE_ENV npm --prefix "${ROOT}/web" run build
 
+echo "==> Reports name the artifacts this build produces (tools/check_artifacts.mjs)"
+node "${ROOT}/tools/check_artifacts.mjs"
+
 echo "==> UI: headless Chrome DOM, CSP, layout, keyboard and axe-core gate"
 node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
 

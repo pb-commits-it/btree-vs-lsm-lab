@@ -9,11 +9,16 @@
 // Writes <out-dir>/lh-<form>-<theme>.json (full reports) and <out-dir>/summary.json (scores,
 // LCP/TBT/CLS, load averages, CPU model and thread count, Chrome and Lighthouse versions, and
 // the git commit and tree hash measured; no hostname, username or path).
+// The module and web/dist are rebuilt from the working tree first (LIGHTHOUSE_NO_BUILD=1 serves
+// the existing build, and the summary says so); the summary records the SHA-256 of every served
+// file and a manifest hash (hashed before and after the runs), plus the build commands and tool
+// versions. tools/check_artifacts.mjs re-derives the hashes from a fresh build and compares.
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { WASM_BUILD_COMMAND, WEB_BUILD_COMMAND, buildWasm, buildWeb, gitInfo, treeArtifact, wasmArtifact, wasmToolVersions, webToolVersions } from "./artifacts.mjs";
 import { findChrome, startStaticServer } from "./cdp_helper.mjs";
 
 const LH_VERSION = "13.9.1";
@@ -33,7 +38,6 @@ const repoRelative = (p) => {
 };
 
 const chrome = findChrome();
-const git = (args) => execFileSync("git", ["-C", ROOT, ...args], { encoding: "utf8" }).trim();
 const cli = process.env.LIGHTHOUSE_CLI;
 const [cmd, pre] = cli ? [process.execPath, [cli]] : ["npx", ["--yes", `lighthouse@${LH_VERSION}`]];
 
@@ -48,6 +52,15 @@ function run(args) {
     });
   });
 }
+
+const builtInRun = process.env.LIGHTHOUSE_NO_BUILD !== "1";
+if (builtInRun) {
+  buildWasm();
+  buildWeb();
+}
+const gitAtStart = gitInfo();
+const wasmBefore = wasmArtifact();
+const servedBefore = treeArtifact(DIST);
 
 const server = await startStaticServer(DIST);
 // Warm the server's compression cache (a static host would serve precompressed files).
@@ -96,6 +109,9 @@ try {
   await server.close();
 }
 
+const servedAfter = treeArtifact(DIST);
+if (servedAfter.manifest_sha256 !== servedBefore.manifest_sha256) throw new Error("web/dist changed during the runs");
+
 const ok = results.length === STATES.length && results.every((r) => r.performance >= 0.95 && r.accessibility === 1 && r.best_practices === 1);
 const summary = {
   schema: "btree-vs-lsm-lab/lighthouse/v1",
@@ -103,7 +119,15 @@ const summary = {
   command: `node tools/lighthouse_4state.mjs ${repoRelative(OUT)}`,
   lighthouse: `lighthouse@${LH_VERSION} --only-categories=performance,accessibility,best-practices --chrome-flags="--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage" --max-wait-for-load=90000 [--preset=desktop]`,
   served: "web/dist over http://127.0.0.1:<port> with brotli (tools/cdp_helper.mjs startStaticServer)",
-  git: { sha: git(["rev-parse", "HEAD"]), tree: git(["rev-parse", "HEAD^{tree}"]), dirty: git(["status", "--porcelain"]) !== "" },
+  git: gitAtStart,
+  build: {
+    built_in_this_run: builtInRun,
+    wasm_command: WASM_BUILD_COMMAND,
+    web_command: WEB_BUILD_COMMAND,
+    tools: { ...wasmToolVersions(), ...webToolVersions() },
+  },
+  wasm: wasmBefore,
+  served_files: servedBefore,
   chrome: execFileSync(chrome, ["--version"], { encoding: "utf8" }).trim(),
   node: process.version,
   host: { cpu_model: os.cpus()[0]?.model ?? "unknown", cpu_count: os.cpus().length },

@@ -11,13 +11,18 @@
 //     may reuse compiled code across iterations; 3 warmups discarded).
 //   * run_three / pareto: one long-lived instance, 3 warmups discarded.
 //
-// The JSON records the CPU model, thread count, load averages, Node/V8 versions and the git
-// commit and tree hash measured; no hostname, username or path. GPU: not measured.
+// The module is rebuilt from the working tree first (scripts/build_wasm.sh; BENCH_NO_BUILD=1
+// measures the existing file instead, and the report says so). The JSON records the SHA-256 and
+// size of the measured module (hashed before and after the run), the build command and tool
+// versions, the CPU model, thread count, load averages, Node/V8 versions and the git commit and
+// tree hash; no hostname, username or path. GPU: not measured.
+// tools/check_artifacts.mjs re-derives the module hash from a fresh build and compares.
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WASM_BUILD_COMMAND, buildWasm, gitInfo, wasmArtifact, wasmToolVersions } from "./artifacts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WASM = join(ROOT, "dist", "btree_lsm_lab.wasm");
@@ -61,19 +66,11 @@ function summarize(samples) {
   };
 }
 
-function gitInfo() {
-  const run = (args) => {
-    try {
-      return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim();
-    } catch {
-      return null;
-    }
-  };
-  const status = run(["status", "--porcelain"]);
-  return { sha: run(["rev-parse", "HEAD"]), tree: run(["rev-parse", "HEAD^{tree}"]), dirty: status === null ? null : status.length > 0 };
-}
-
+const builtInRun = process.env.BENCH_NO_BUILD !== "1";
+if (builtInRun) buildWasm();
+const artifactBefore = wasmArtifact(WASM);
 const bytes = readFileSync(WASM);
+if (wasmArtifact(WASM).sha256 !== artifactBefore.sha256) throw new Error("module changed while reading");
 
 function bridge(instance) {
   const x = instance.exports;
@@ -200,6 +197,8 @@ for (let i = 0; i < N_PARETO; i++) {
 }
 
 const loadEnd = os.loadavg();
+const artifactAfter = wasmArtifact(WASM);
+if (artifactAfter.sha256 !== artifactBefore.sha256) throw new Error("dist/btree_lsm_lab.wasm changed during the run");
 const cpus = os.cpus();
 const perPreset = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, summarize(v)]));
 
@@ -208,7 +207,12 @@ const result = {
   timestamp_utc: new Date().toISOString(),
   command: `node tools/bench_wasm.mjs ${repoRelative(resolve(outPath))}`,
   git: gitInfo(),
-  wasm: { path: "dist/btree_lsm_lab.wasm", bytes: statSync(WASM).size },
+  wasm: artifactBefore,
+  wasm_build: {
+    built_in_this_run: builtInRun,
+    command: WASM_BUILD_COMMAND,
+    tools: wasmToolVersions(),
+  },
   host: {
     platform: os.platform(),
     arch: os.arch(),
@@ -261,7 +265,7 @@ result.targets_met = {
 writeFileSync(resolve(outPath), `${JSON.stringify(result, null, 2)}\n`);
 const m = result.metrics;
 console.log(`host: ${result.host.cpu_model} x${result.host.cpu_count}; load ${loadStart.map((v) => v.toFixed(2)).join(" ")} -> ${loadEnd.map((v) => v.toFixed(2)).join(" ")}`);
-console.log(`git ${result.git.sha}${result.git.dirty ? " (dirty)" : ""}; wasm ${result.wasm.bytes} bytes; GPU: not measured`);
+console.log(`git ${result.git.sha}${result.git.dirty ? " (dirty)" : ""}; wasm ${result.wasm.bytes} bytes sha256 ${result.wasm.sha256}${builtInRun ? " (built in this run)" : ""}; GPU: not measured`);
 for (const [name, s] of Object.entries(m)) {
   console.log(
     `${name.padEnd(28)} n=${String(s.n).padStart(3)} wall p50=${s.p50_ms.toFixed(2)} ms p95=${s.p95_ms.toFixed(2)} ms` +
