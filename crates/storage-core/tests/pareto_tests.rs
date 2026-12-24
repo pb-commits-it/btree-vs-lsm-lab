@@ -56,7 +56,11 @@ fn sweep_points_equal_direct_fast_runs_on_the_same_active_trace() {
             .expect("direct run");
         assert_eq!(p.waf.to_bits(), direct.waf.to_bits(), "WAF point {i}");
         assert_eq!(p.raf.map(f64::to_bits), direct.raf.map(f64::to_bits));
-        assert_eq!(p.saf.to_bits(), direct.saf.to_bits(), "SAF point {i}");
+        assert_eq!(
+            p.saf.map(f64::to_bits),
+            direct.saf.map(f64::to_bits),
+            "SAF point {i}"
+        );
     }
     let engines: Vec<EngineKind> = res.points[13..].iter().map(|p| p.engine).collect();
     assert_eq!(
@@ -97,12 +101,16 @@ fn active_points_reuse_identical_sweep_configs_and_compute_others() {
         assert_eq!(p.same_as_sweep, None);
         let direct = run_single_engine_fast(engine, &custom, &ops, lk, lb).expect("direct");
         assert_eq!(p.waf.to_bits(), direct.waf.to_bits());
-        assert_eq!(p.saf.to_bits(), direct.saf.to_bits());
+        assert_eq!(p.saf.map(f64::to_bits), direct.saf.map(f64::to_bits));
     }
 }
 
 fn coords(p: &ParetoPoint) -> [f64; 3] {
-    [p.waf, p.raf.unwrap_or(f64::INFINITY), p.saf]
+    [
+        p.waf,
+        p.raf.unwrap_or(f64::INFINITY),
+        p.saf.expect("presets end with live data"),
+    ]
 }
 
 #[test]
@@ -151,7 +159,7 @@ fn check_frontier(
 fn two_d_frontiers_are_lower_left_staircases() {
     let waf = |p: &ParetoPoint| Some(p.waf);
     let raf = |p: &ParetoPoint| p.raf;
-    let saf = |p: &ParetoPoint| Some(p.saf);
+    let saf = |p: &ParetoPoint| p.saf;
     for preset in list_presets() {
         let res = run_pareto(&preset.config).expect("pareto");
         check_frontier(&res.points, &res.frontier_waf_raf, waf, raf);
@@ -177,6 +185,10 @@ fn rum_tradeoff_visible_in_sweep_for_random_writes() {
 }
 
 fn synth(index: u8, waf: f64, raf: Option<f64>, saf: f64) -> ParetoPoint {
+    synth_opt(index, waf, raf, Some(saf))
+}
+
+fn synth_opt(index: u8, waf: f64, raf: Option<f64>, saf: Option<f64>) -> ParetoPoint {
     ParetoPoint {
         index,
         source: PointSource::Sweep,
@@ -261,4 +273,86 @@ fn pareto_output_is_deterministic_and_validates_config() {
         run_pareto(&bad).expect_err("invalid").code,
         "INVALID_SIZE_RATIO"
     );
+}
+
+#[test]
+fn undefined_saf_points_leave_the_3d_set_and_saf_planes_but_stay_in_waf_raf() {
+    let pts = vec![
+        synth(0, 2.0, Some(1.0), 2.0),
+        synth_opt(1, 1.0, Some(0.5), None), // would dominate 0 if its SAF counted
+        synth(2, 3.0, Some(0.2), 4.0),
+    ];
+    assert_eq!(pareto_3d(&pts), vec![0, 2]);
+    assert_eq!(frontier_2d(&pts, Axis::Waf, Axis::Raf), vec![1, 2]);
+    assert_eq!(frontier_2d(&pts, Axis::Waf, Axis::Saf), vec![0]);
+    assert_eq!(frontier_2d(&pts, Axis::Raf, Axis::Saf), vec![2, 0]);
+}
+
+fn assert_saf_undefined_everywhere(cfg: &LabConfig) {
+    let run = storage_core::run_three_engines(cfg).expect("run");
+    assert_eq!(run.oracle_mismatches, 0);
+    for e in [&run.btree, &run.leveled, &run.tiered] {
+        assert_eq!(e.stats.live_logical_bytes, 0, "{:?}", e.engine);
+        assert_eq!(
+            e.saf, None,
+            "{:?}: SAF must be undefined, not a ratio",
+            e.engine
+        );
+        assert_eq!(e.stats.saf(), None);
+    }
+    let last = run.frames.last().expect("frames");
+    assert_eq!(
+        (last.btree.saf, last.leveled.saf, last.tiered.saf),
+        (None, None, None)
+    );
+    let json = serde_json::to_value(&run).expect("json");
+    assert!(json["btree"]["saf"].is_null());
+    let res = run_pareto(cfg).expect("pareto");
+    assert_eq!(res.live_logical_bytes, 0);
+    assert!(res.points.iter().all(|p| p.saf.is_none()));
+    assert!(res.pareto_3d.is_empty() && res.points.iter().all(|p| !p.on_pareto_3d));
+    assert!(res.frontier_waf_saf.is_empty() && res.frontier_raf_saf.is_empty());
+    if res.points.iter().any(|p| p.raf.is_some()) {
+        assert!(
+            !res.frontier_waf_raf.is_empty(),
+            "WAF x RAF keeps the points"
+        );
+    }
+    assert!(res.saf_missing_rule.contains("undefined"));
+}
+
+#[test]
+fn empty_trace_has_undefined_saf() {
+    // GET-only with no warmup: nothing is ever written.
+    let cfg = LabConfig {
+        ops: 500,
+        put_weight: 0.0,
+        get_weight: 1.0,
+        warmup_puts: 0,
+        ..LabConfig::default()
+    };
+    let ops = generate_workload(&cfg).expect("ops");
+    assert!(ops.iter().all(|o| matches!(o, WorkloadOp::Get { .. })));
+    assert_saf_undefined_everywhere(&cfg);
+}
+
+#[test]
+fn delete_to_empty_trace_has_undefined_saf() {
+    // A rolling queue of 600 PUTs, then GETs and DELETEs that drain it: data stays on disk
+    // (tombstones, B+Tree pages) while no live logical bytes remain.
+    let cfg = LabConfig {
+        ops: 2_000,
+        distribution: storage_core::KeyDistribution::RollingQueue,
+        put_weight: 0.0,
+        get_weight: 0.2,
+        scan_weight: 0.0,
+        delete_weight: 0.8,
+        warmup_puts: 600,
+        ..LabConfig::default()
+    };
+    let ops = generate_workload(&cfg).expect("ops");
+    assert_eq!(live_after(&ops).1, 0);
+    assert_saf_undefined_everywhere(&cfg);
+    let run = storage_core::run_three_engines(&cfg).expect("run");
+    assert!(run.btree.stats.disk_bytes_total > 0 && run.leveled.stats.disk_bytes_total > 0);
 }

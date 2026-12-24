@@ -56,6 +56,8 @@ export interface ChartSummary {
   frontier: number[];
   plotted: number;
   excluded: number;
+  /** Names of the plotted axes some configurations have no value for (RAF without reads, SAF without live data). */
+  missing: string[];
   nd3: number;
   xName: string;
   yName: string;
@@ -459,6 +461,7 @@ export class ParetoChart {
     const all = bundle.pareto.points;
     const pts = all.filter((p) => metricValue(p, xm, kind) !== null && metricValue(p, ym, kind) !== null);
     const excluded = all.length - pts.length;
+    const missing = [xm, ym].filter((mm) => all.some((p) => metricValue(p, mm, kind) === null)).map((mm) => metricName(mm, kind));
     const xs = pts.map((p) => metricValue(p, xm, kind) ?? 0);
     const ys = pts.map((p) => metricValue(p, ym, kind) ?? 0);
     const ss = pts.map((p) => metricValue(p, sm, kind) ?? 0);
@@ -741,6 +744,7 @@ export class ParetoChart {
       frontier,
       plotted: pts.length,
       excluded,
+      missing,
       nd3: all.filter((p) => p.on_pareto_3d).length,
       xName,
       yName,

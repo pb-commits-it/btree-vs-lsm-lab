@@ -9,6 +9,7 @@
 //   * filter lab: 13-point FPR sweep, single-key probe (present, false positive, rejected key)
 //   * mixer: a custom run changes the result, the copied seed URL reloads to the same digest
 //     (clipboard and fallback field), and a rejected value shows a structured error
+//   * a delete-to-empty trace shows SAF as — and plots no SAF projection
 //   * seeds: 2^53 - 1 runs and re-encodes exactly; URL and mixer seeds above it are rejected
 //   * ledger: engine filter, paging, Export JSON produces valid JSON with the same digest
 //   * method drawer: dialog focus handling, WAL switch re-runs and flips the chart footnote
@@ -91,6 +92,7 @@ function nodeLab() {
     presets: take(x.lab_list_presets()).data,
     run: (cfg) => call(x.lab_run_three, JSON.stringify(cfg)).data,
     probe: (n, q, b, s) => take(x.lab_probe_filter(n, q, b, s)).data,
+    encode: (cfg) => call(x.lab_encode_url, JSON.stringify(cfg)).data,
   };
 }
 const ref = nodeLab();
@@ -475,6 +477,21 @@ try {
   await sleep(150);
   const se = await evaluate(`({ code: document.body.getAttribute("data-mix-error"), text: document.getElementById("mx-err").textContent, inv: document.getElementById("mx-seed").getAttribute("aria-invalid"), d: document.body.getAttribute("data-digest") })`);
   check(se.code === "INVALID_SEED" && /Seed/.test(se.text) && se.inv === "true" && se.d === dBefore, `mixer seed 9007199254740993 is rejected with a structured error and nothing ran (${se.text.slice(0, 90)})`);
+
+  // --- SAF undefined: a trace that deletes everything it wrote shows "—", not a ratio
+  const emptyCfg = { ...ref.presets.find((p) => p.slug === "tombstone-delete-churn").config, preset_slug: "custom", ops: 2000, put_weight: 0, get_weight: 0.2, scan_weight: 0, delete_weight: 0.8, warmup_puts: 600 };
+  await navigate(`${server.baseUrl}/?${ref.encode(emptyCfg)}&still=1`, "delete-to-empty trace");
+  const SAF_ROW = `[...document.querySelectorAll("#score-body tr")].find((r) => r.querySelector("th").textContent.startsWith("SAF"))`;
+  const sv = await evaluate(`({ cells: [...${SAF_ROW}.querySelectorAll("td")].map((t) => t.textContent), cap: document.getElementById("hero-caption").textContent, ms: document.getElementById("mscore").textContent })`);
+  check(sv.cells.length === 3 && sv.cells.every((c) => c === "—") && /SAF is undefined because no live data remains/.test(sv.cap) && /0 non-dominated in 3D/.test(sv.cap), `delete-to-empty: SAF shows — for every engine and the caption says why (${sv.cells.join("|")})`);
+  await evaluate(`document.querySelector('#ctl-extra [data-proj="ws"]').click()`);
+  await sleep(100);
+  const ws = await evaluate(`({ f: document.body.getAttribute("data-frontier"), cap: document.getElementById("hero-caption").textContent })`);
+  check(ws.f === "" && /16 configurations have no SAF on this trace and are not plotted/.test(ws.cap), `delete-to-empty: WAF × SAF plots nothing and says so (${ws.cap.slice(0, 160)})`);
+  await evaluate(`document.querySelector('#ctl-extra [data-proj="wr"]').click()`);
+  await sleep(100);
+  const wr = await evaluate(`document.body.getAttribute("data-frontier")`);
+  check(wr !== null && wr.split(",").filter(Boolean).length > 0, `delete-to-empty: WAF × RAF keeps its frontier (${wr})`);
 
   // --- ledger
   await open(1440, 900, "light");

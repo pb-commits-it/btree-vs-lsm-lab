@@ -27,9 +27,21 @@ fn all_six_presets_have_zero_oracle_mismatches_and_valid_accounting() {
         assert_eq!(res.tiered.stats.memtable_bytes, 0);
 
         // All non-empty live datasets have SAF >= 1.0 after mandatory flush.
-        assert!(res.btree.saf >= 1.0, "btree saf < 1.0 on {}", p.slug);
-        assert!(res.leveled.saf >= 1.0, "leveled saf < 1.0 on {}", p.slug);
-        assert!(res.tiered.saf >= 1.0, "tiered saf < 1.0 on {}", p.slug);
+        assert!(
+            res.btree.saf.is_some_and(|v| v >= 1.0),
+            "btree saf < 1.0 on {}",
+            p.slug
+        );
+        assert!(
+            res.leveled.saf.is_some_and(|v| v >= 1.0),
+            "leveled saf < 1.0 on {}",
+            p.slug
+        );
+        assert!(
+            res.tiered.saf.is_some_and(|v| v >= 1.0),
+            "tiered saf < 1.0 on {}",
+            p.slug
+        );
     }
 }
 

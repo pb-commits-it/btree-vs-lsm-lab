@@ -10,6 +10,9 @@
 
 import { ENGINES, type BTreePageInfo, type EngineKey, type LabRunResult, type SstInfo } from "./types.js";
 
+/** SAF to 2 decimals, or "—" when it is undefined (no live data at the end of the trace). */
+const safText = (v: number | null): string => (v === null ? "—" : v.toFixed(2));
+
 const NS = "http://www.w3.org/2000/svg";
 const PAGE = 4096;
 
@@ -152,7 +155,7 @@ export class PageMap {
     // B+Tree: root first.
     const bt = run.btree.btree_pages;
     const top = bt.reduce((m, p) => Math.max(m, p.level), 0);
-    section("btree", bt.length, ` · height ${run.btree.tree_height} · SAF ${run.btree.saf.toFixed(2)}`);
+    section("btree", bt.length, ` · height ${run.btree.tree_height} · SAF ${safText(run.btree.saf)}`);
     for (let lv = top; lv >= 0; lv--) {
       const pages = bt.filter((p) => p.level === lv).sort((a, b) => (a.min_key < b.min_key ? -1 : a.min_key > b.min_key ? 1 : a.page_id - b.page_id));
       const name = btreeLevelName(lv, top);
@@ -174,7 +177,7 @@ export class PageMap {
       const res = run[key];
       const ssts = res.sstables;
       const total = ssts.reduce((a, t) => a + t.total_pages, 0);
-      section(key, total, ` · ${ssts.length} SSTables · SAF ${res.saf.toFixed(2)}`);
+      section(key, total, ` · ${ssts.length} SSTables · SAF ${safText(res.saf)}`);
       const levels = Math.max(res.level_pages.length, ...ssts.map((t) => t.level + 1));
       for (let lv = 0; lv < levels; lv++) {
         const list = ssts.filter((t) => t.level === lv).sort((a, b) => (a.min_key < b.min_key ? -1 : a.min_key > b.min_key ? 1 : a.sst_id - b.sst_id));

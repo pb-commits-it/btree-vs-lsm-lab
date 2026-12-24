@@ -443,11 +443,13 @@ impl IoStats {
     }
 
     /// Space Amplification Factor: physical 4 KiB disk bytes / live logical bytes.
-    pub fn saf(&self) -> f64 {
+    /// Returns `None` when no live logical bytes remain (empty or deleted-to-empty traces):
+    /// the ratio is undefined, like RAF without reads.
+    pub fn saf(&self) -> Option<f64> {
         if self.live_logical_bytes == 0 {
-            return if self.disk_bytes_total == 0 { 0.0 } else { 1.0 };
+            return None;
         }
-        (self.disk_bytes_total as f64) / (self.live_logical_bytes as f64)
+        Some((self.disk_bytes_total as f64) / (self.live_logical_bytes as f64))
     }
 
     pub fn filter_fpr(&self) -> Option<f64> {
@@ -528,7 +530,8 @@ pub struct EngineFrameMetrics {
     pub raf: Option<f64>,
     pub point_raf: Option<f64>,
     pub scan_raf: Option<f64>,
-    pub saf: f64,
+    /// `None` when no live logical bytes remain (see [`IoStats::saf`]).
+    pub saf: Option<f64>,
     pub pages_written: u64,
     pub point_pages_read: u64,
     pub scan_pages_read: u64,
@@ -565,7 +568,8 @@ pub struct EngineResult {
     pub raf: Option<f64>,
     pub point_raf: Option<f64>,
     pub scan_raf: Option<f64>,
-    pub saf: f64,
+    /// `None` when no live logical bytes remain (see [`IoStats::saf`]).
+    pub saf: Option<f64>,
     pub filter_fpr: Option<f64>,
     pub tree_height: u8,
     pub btree_pages: Vec<BTreePageInfo>,

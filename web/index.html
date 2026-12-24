@@ -270,7 +270,7 @@
         <dl class="defs defs-1">
           <div><dt>WAF</dt><dd>Physical bytes written to 4 KiB pages divided by the logical key and value bytes the workload wrote.</dd></div>
           <div><dt>RAF</dt><dd>4 KiB pages read from disk per foreground operation. <b>point</b> is pages read by GETs per GET; <b>scan</b> is pages read by SCANs per SCAN. Reads done by compactions and by the write path are counted separately and are not in RAF.</dd></div>
-          <div><dt>SAF</dt><dd>Bytes held on disk at the end of the trace divided by the live logical bytes: dead versions, tombstones, half-empty pages and filter and index blocks all add to it.</dd></div>
+          <div><dt>SAF</dt><dd>Bytes held on disk at the end of the trace divided by the live logical bytes: dead versions, tombstones, half-empty pages and filter and index blocks all add to it. When no live data remains (an empty or deleted-to-empty trace) SAF is undefined and shown as —; those configurations are left out of the 3D ranking and the SAF projections and stay in WAF × RAF.</dd></div>
         </dl>
         <h3>Oracle</h3>
         <p>An ordered map runs the same trace next to the engines. Every GET and SCAN result of every engine is compared with it, and the whole key space is compared once more at the end. <span id="m-oracle"></span></p>

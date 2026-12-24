@@ -175,7 +175,8 @@ pub struct ParetoPoint {
     pub point_raf: Option<f64>,
     /// Pages read per foreground SCAN (`None` when the trace has no SCANs).
     pub scan_raf: Option<f64>,
-    pub saf: f64,
+    /// `None` when the trace ends with no live logical bytes (SAF undefined).
+    pub saf: Option<f64>,
     pub pages_written: u64,
     pub foreground_pages_read: u64,
     pub disk_bytes: u64,
@@ -202,11 +203,17 @@ pub struct ParetoResult {
     pub frontier_waf_saf: Vec<u8>,
     pub frontier_raf_saf: Vec<u8>,
     pub raf_missing_rule: String,
+    pub saf_missing_rule: String,
 }
 
 /// Human-readable statement of the missing-RAF rule embedded in every result.
 pub const RAF_MISSING_RULE: &str = "3D: missing RAF ranks as +inf (ties with other missing RAF); \
 2D WAF-RAF and RAF-SAF: points without RAF are excluded";
+
+/// Human-readable statement of the undefined-SAF rule embedded in every result.
+pub const SAF_MISSING_RULE: &str =
+    "SAF is undefined when no live logical bytes remain: such points \
+are excluded from the 3D set and from the WAF-SAF and RAF-SAF frontiers, and kept in WAF-RAF";
 
 /// Live key count and live logical bytes after replaying `ops` (matches the lockstep oracle).
 pub fn live_after(ops: &[WorkloadOp]) -> (u64, u64) {
@@ -265,15 +272,20 @@ pub fn non_dominated(coords: &[Vec<f64>]) -> Vec<usize> {
         .collect()
 }
 
-/// 3D `(WAF, RAF, SAF)` non-dominated set using the missing-RAF rule.
+/// 3D `(WAF, RAF, SAF)` non-dominated set using the missing-RAF rule; points with an
+/// undefined SAF are excluded (see [`SAF_MISSING_RULE`]).
 pub fn pareto_3d(points: &[ParetoPoint]) -> Vec<u8> {
-    let coords: Vec<Vec<f64>> = points
+    let eligible: Vec<&ParetoPoint> = points
         .iter()
-        .map(|p| vec![rank(Some(p.waf)), rank(p.raf), rank(Some(p.saf))])
+        .filter(|p| p.saf.is_some_and(|v| !v.is_nan()))
+        .collect();
+    let coords: Vec<Vec<f64>> = eligible
+        .iter()
+        .map(|p| vec![rank(Some(p.waf)), rank(p.raf), rank(p.saf)])
         .collect();
     non_dominated(&coords)
         .into_iter()
-        .map(|i| points[i].index)
+        .map(|i| eligible[i].index)
         .collect()
 }
 
@@ -289,7 +301,7 @@ fn axis_value(p: &ParetoPoint, a: Axis) -> Option<f64> {
     match a {
         Axis::Waf => Some(rank(Some(p.waf))),
         Axis::Raf => p.raf.filter(|v| !v.is_nan()),
-        Axis::Saf => Some(rank(Some(p.saf))),
+        Axis::Saf => p.saf.filter(|v| !v.is_nan()),
     }
 }
 
@@ -406,6 +418,7 @@ pub fn run_pareto_on_ops(cfg: &LabConfig, ops: &[WorkloadOp]) -> Result<ParetoRe
         pareto_3d: set3,
         points,
         raf_missing_rule: RAF_MISSING_RULE.to_string(),
+        saf_missing_rule: SAF_MISSING_RULE.to_string(),
     })
 }
 

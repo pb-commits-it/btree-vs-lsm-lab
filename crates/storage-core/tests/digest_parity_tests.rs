@@ -88,9 +88,9 @@ fn canonical_json_has_fixed_key_order_and_round_trips_floats() {
     // f64 text is an exact round-trip form (checked with the std correctly-rounded parser).
     for x in [
         res.btree.waf,
-        res.leveled.saf,
+        res.leveled.saf.expect("saf"),
         res.tiered.raf.unwrap_or(0.0),
-        res.leveled.stats.saf(),
+        res.leveled.stats.saf().expect("saf"),
         res.config.zipf_theta,
         0.1 + 0.2,
         1e-300,

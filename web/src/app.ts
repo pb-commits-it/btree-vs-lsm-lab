@@ -253,17 +253,18 @@ function renderMobileScore(b: RunBundle): void {
   }
 }
 
-function renderCaption(b: RunBundle, frontierN: number, plotted: number, excluded: number, nd3: number): void {
+function renderCaption(b: RunBundle, frontierN: number, plotted: number, excluded: number, missing: string[], nd3: number): void {
   const cap = $("hero-caption");
   cap.textContent = "";
   const c = b.config;
   h(cap, "b", null, `n = ${int(b.run.ops_executed)} ops · ${c.preset_slug} · seed ${c.seed}.`);
   const axes = st.log ? "Log axes." : "Axes from zero.";
-  const ex = excluded > 0 ? ` ${excluded} configurations have no ${metricName(1, st.raf)} on this trace and are not plotted.` : "";
+  const ex = excluded > 0 ? ` ${excluded} configurations have no ${missing.join(" or ")} on this trace and are not plotted.` : "";
+  const safNote = b.pareto.live_logical_bytes === 0 ? " SAF is undefined because no live data remains, so no configuration is ranked in 3D." : "";
   cap.appendChild(
     document.createTextNode(
       ` 3 active engines (preset config) + 13 sweep configs, every read checked against a reference map. ${axes} ` +
-        `${frontierN} of ${plotted} points on the 2D frontier, ${nd3} non-dominated in 3D (tinted); shaded area is dominated.${ex} ` +
+        `${frontierN} of ${plotted} points on the 2D frontier, ${nd3} non-dominated in 3D (tinted); shaded area is dominated.${ex}${safNote} ` +
         `Page-accurate simulation: 4 KiB pages, ${c.buffer_pool_pages}-page LRU buffer per engine, `,
     ),
   );
@@ -326,7 +327,7 @@ function renderChart(): void {
     }).join("; ") +
     `. ${sum.frontier.length} of ${sum.plotted} points are on the 2D frontier.`;
   $("hero-chart-desc").textContent = desc;
-  renderCaption(b, sum.frontier.length, sum.plotted, sum.excluded, sum.nd3);
+  renderCaption(b, sum.frontier.length, sum.plotted, sum.excluded, sum.missing, sum.nd3);
   document.body.setAttribute("data-frontier", sum.frontier.join(","));
   document.body.setAttribute("data-view-proj", st.proj);
   document.body.setAttribute("data-view-raf", st.raf);

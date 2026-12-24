@@ -69,7 +69,8 @@ export interface EngineResult {
   raf: number | null;
   point_raf: number | null;
   scan_raf: number | null;
-  saf: number;
+  /** null when no live logical bytes remain (SAF undefined). */
+  saf: number | null;
   filter_fpr: number | null;
   tree_height: number;
   btree_pages: BTreePageInfo[];
@@ -176,7 +177,7 @@ export interface KeyProbeResult {
 export interface EngineFrameMetrics {
   waf: number;
   raf: number | null;
-  saf: number;
+  saf: number | null;
 }
 
 export interface ScrubFrame {
@@ -215,7 +216,8 @@ export interface ParetoPoint {
   raf: number | null;
   point_raf: number | null;
   scan_raf: number | null;
-  saf: number;
+  /** null when no live logical bytes remain (SAF undefined). */
+  saf: number | null;
   same_as_sweep: number | null;
   on_pareto_3d: boolean;
 }
@@ -231,6 +233,8 @@ export interface ParetoResult {
   frontier_waf_raf: number[];
   frontier_waf_saf: number[];
   frontier_raf_saf: number[];
+  raf_missing_rule: string;
+  saf_missing_rule: string;
 }
 
 export interface LabErrorBody {
