@@ -1,11 +1,22 @@
 #!/usr/bin/env node
 // CPU microbenchmarks for dist/btree_lsm_lab.wasm (Node >= 22, no npm dependencies).
-// Usage: node tools/bench_wasm.mjs <output.json>
-// GPU: not measured.
+// Usage: node tools/bench_wasm.mjs <output.json>      e.g. node tools/bench_wasm.mjs bench/bench_wasm.json
+//
+//   * cold_compile_instantiate: one fresh `node` process per sample, so nothing compiled is
+//     reused; times WebAssembly.compile(bytes) + WebAssembly.instantiate(module) (the path the
+//     page takes), with the file already read. No warmup samples are discarded.
+//   * cold_first_run_three: in the same fresh process, the first three-engine run of the first
+//     preset (includes the lazy compilation of the functions it calls).
+//   * warm_reinstantiate: WebAssembly.instantiate(bytes) repeated in this process (the engine
+//     may reuse compiled code across iterations; 3 warmups discarded).
+//   * run_three / pareto: one long-lived instance, 3 warmups discarded.
+//
+// The JSON records the CPU model, thread count, load averages, Node/V8 versions and the git
+// commit and tree hash measured; no hostname, username or path. GPU: not measured.
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync } from "node:fs";
 import os from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -16,6 +27,7 @@ if (!outPath) {
   process.exit(2);
 }
 
+const N_COLD = Number(process.env.BENCH_N_COLD || 40);
 const N_INSTANTIATE = Number(process.env.BENCH_N_INSTANTIATE || 40);
 const N_THREE = Number(process.env.BENCH_N_THREE || 60);
 const N_PARETO = Number(process.env.BENCH_N_PARETO || 30);
@@ -52,7 +64,7 @@ function gitInfo() {
     }
   };
   const status = run(["status", "--porcelain"]);
-  return { sha: run(["rev-parse", "HEAD"]), dirty: status === null ? null : status.length > 0 };
+  return { sha: run(["rev-parse", "HEAD"]), tree: run(["rev-parse", "HEAD^{tree}"]), dirty: status === null ? null : status.length > 0 };
 }
 
 const bytes = readFileSync(WASM);
@@ -90,7 +102,49 @@ function timed(fn) {
 
 const loadStart = os.loadavg();
 
-// 1. Cold WebAssembly.instantiate from bytes (compile + instantiate each time).
+// 0. Cold start: a fresh process per sample (no compiled code can be reused).
+const COLD_CHILD = `
+import { readFileSync } from "node:fs";
+const bytes = readFileSync(process.argv[1]);
+const t0 = performance.now();
+const module = await WebAssembly.compile(bytes);
+const t1 = performance.now();
+const instance = await WebAssembly.instantiate(module, {});
+const t2 = performance.now();
+const x = instance.exports;
+// First three-engine run in this process (V8 compiles wasm functions lazily, on first call).
+const cfg = new TextEncoder().encode(process.argv[2]);
+const t3 = performance.now();
+const ptr = x.alloc(cfg.length);
+new Uint8Array(x.memory.buffer, ptr, cfg.length).set(cfg);
+const packed = x.lab_run_three(ptr, cfg.length);
+const t4 = performance.now();
+const len = Number(packed & 0xffffffffn);
+const ok = new TextDecoder().decode(new Uint8Array(x.memory.buffer, Number(packed >> 32n), 11)) === '{"ok":true,';
+x.dealloc(Number(packed >> 32n), len);
+x.dealloc(ptr, cfg.length);
+if (!ok) throw new Error("first run failed");
+process.stdout.write(JSON.stringify({ compile: t1 - t0, instantiate: t2 - t1, total: t2 - t0, firstRun: t4 - t3 }));
+`;
+const coldTotal = [];
+const coldCompile = [];
+const coldInst = [];
+const coldFirstRun = [];
+const firstPreset = (() => {
+  const { instance } = { instance: new WebAssembly.Instance(new WebAssembly.Module(bytes), {}) };
+  return JSON.stringify(JSON.parse(bridge(instance).take(instance.exports.lab_list_presets())).data[0].config);
+})();
+for (let i = 0; i < N_COLD; i++) {
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", COLD_CHILD, WASM, firstPreset], { encoding: "utf8" });
+  const s = JSON.parse(out);
+  coldTotal.push(s.total);
+  coldCompile.push(s.compile);
+  coldInst.push(s.instantiate);
+  coldFirstRun.push(s.firstRun);
+}
+
+// 1. Warm re-instantiation from bytes in this process (compile + instantiate each time; the
+//    engine may reuse compiled code, so this is not a cold start).
 const instSamples = [];
 const instCpu = [];
 for (let i = 0; i < N_INSTANTIATE + WARMUP; i++) {
@@ -146,13 +200,12 @@ const perPreset = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k
 const result = {
   schema: "btree-vs-lsm-lab/bench/v1",
   timestamp_utc: new Date().toISOString(),
-  command: `node tools/bench_wasm.mjs ${process.argv[2]}`,
+  command: `node tools/bench_wasm.mjs ${relative(ROOT, resolve(outPath)).split("\\").join("/")}`,
   git: gitInfo(),
   wasm: { path: "dist/btree_lsm_lab.wasm", bytes: statSync(WASM).size },
   host: {
     platform: os.platform(),
     arch: os.arch(),
-    release: os.release(),
     cpu_model: cpus[0]?.model ?? "unknown",
     cpu_count: cpus.length,
     total_mem_bytes: os.totalmem(),
@@ -163,7 +216,14 @@ const result = {
   },
   gpu: "not measured",
   metrics: {
-    cold_instantiate: { ...summarize(instSamples), process_cpu: summarize(instCpu) },
+    cold_compile_instantiate: {
+      ...summarize(coldTotal),
+      fresh_process_per_sample: true,
+      compile: summarize(coldCompile),
+      instantiate: summarize(coldInst),
+    },
+    cold_first_run_three: { ...summarize(coldFirstRun), fresh_process_per_sample: true, preset: JSON.parse(firstPreset).preset_slug },
+    warm_reinstantiate: { ...summarize(instSamples), process_cpu: summarize(instCpu) },
     run_three_preset_4000_ops: {
       ...summarize(threeSamples),
       process_cpu: summarize(threeCpu),
@@ -177,7 +237,7 @@ const result = {
   },
   notes: "targets_met is evaluated on wall-clock p50/p95; process_cpu is informational only",
   targets_c5: {
-    cold_instantiate_p50_ms: 10,
+    cold_compile_instantiate_p50_ms: 10,
     run_three_p50_ms: 15,
     run_three_p95_ms: 35,
     pareto_p50_ms: 45,
@@ -185,7 +245,7 @@ const result = {
   },
 };
 result.targets_met = {
-  cold_instantiate_p50: result.metrics.cold_instantiate.p50_ms < 10,
+  cold_compile_instantiate_p50: result.metrics.cold_compile_instantiate.p50_ms < 10,
   run_three_p50: result.metrics.run_three_preset_4000_ops.p50_ms < 15,
   run_three_p95: result.metrics.run_three_preset_4000_ops.p95_ms < 35,
   pareto_p50: result.metrics.pareto_sweep_13_plus_3.p50_ms < 45,
@@ -198,9 +258,9 @@ console.log(`host: ${result.host.cpu_model} x${result.host.cpu_count}; load ${lo
 console.log(`git ${result.git.sha}${result.git.dirty ? " (dirty)" : ""}; wasm ${result.wasm.bytes} bytes; GPU: not measured`);
 for (const [name, s] of Object.entries(m)) {
   console.log(
-    `${name.padEnd(28)} n=${String(s.n).padStart(3)} wall p50=${s.p50_ms.toFixed(2)} ms p95=${s.p95_ms.toFixed(2)} ms | ` +
-      `process CPU p50=${s.process_cpu.p50_ms.toFixed(2)} ms p95=${s.process_cpu.p95_ms.toFixed(2)} ms`,
+    `${name.padEnd(28)} n=${String(s.n).padStart(3)} wall p50=${s.p50_ms.toFixed(2)} ms p95=${s.p95_ms.toFixed(2)} ms` +
+      (s.process_cpu ? ` | process CPU p50=${s.process_cpu.p50_ms.toFixed(2)} ms p95=${s.process_cpu.p95_ms.toFixed(2)} ms` : " | fresh process per sample"),
   );
 }
 console.log(`targets met: ${JSON.stringify(result.targets_met)}`);
-console.log(`wrote ${resolve(outPath)}`);
+console.log(`wrote ${relative(ROOT, resolve(outPath))}`);
