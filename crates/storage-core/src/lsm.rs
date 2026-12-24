@@ -227,6 +227,11 @@ impl<'a> SstCursor<'a> {
         let sst = &self.run[self.sst_pos];
         if self.block_idx + 1 < self.blocks.len() {
             self.block_idx += 1;
+            // Crossing into a block whose fence lives on the next index page reads that page.
+            let ipage = sst.index_page_of(self.block_idx);
+            if ipage != sst.index_page_of(self.block_idx - 1) {
+                pool.read_page(sst.block_page_id(1, ipage), ReadBucket::Scan, stats);
+            }
             pool.read_page(
                 sst.block_page_id(0, self.block_idx as u32),
                 ReadBucket::Scan,
@@ -235,9 +240,7 @@ impl<'a> SstCursor<'a> {
         } else if self.advance_level_run && self.sst_pos + 1 < self.run.len() {
             self.sst_pos += 1;
             let next_sst = &self.run[self.sst_pos];
-            if next_sst.index_pages > 0 {
-                pool.read_page(next_sst.block_page_id(1, 0), ReadBucket::Scan, stats);
-            }
+            pool.read_page(next_sst.block_page_id(1, 0), ReadBucket::Scan, stats);
             pool.read_page(next_sst.block_page_id(0, 0), ReadBucket::Scan, stats);
             self.blocks = &next_sst.data_blocks;
             self.block_idx = 0;
@@ -819,24 +822,22 @@ impl LsmEngine {
     /// Probe one candidate SSTable during a foreground `GET`.
     /// Returns `Some(hit)` if the key (value or tombstone) was found, or `None` to keep searching.
     fn probe_sst_point(&mut self, level: usize, sst_pos: usize, key: &[u8]) -> Option<PointHit> {
-        let (filter_active, filter_hit, filter_pages, filter_pid) = {
+        let (filter_active, filter_hit, filter_pages) = {
             let sst = &self.levels[level][sst_pos];
             if !sst.overlaps_key(key) {
                 return None;
             }
             let active = sst.filter.is_active();
-            let hit = if active {
-                sst.filter.contains(key)
-            } else {
-                true
-            };
-            (active, hit, sst.filter_pages, sst.block_page_id(2, 0))
+            let (hit, pages) = sst.filter.probe(key);
+            (active, hit, pages)
         };
 
         if filter_active {
-            if filter_pages > 0 {
-                self.pool
-                    .read_page(filter_pid, ReadBucket::Point, &mut self.stats);
+            // Charge every filter page the probe inspects (multi-page filters can need more
+            // than one; a Bloom probe stops at its first zero bit).
+            for &fp in filter_pages.as_slice() {
+                let pid = self.levels[level][sst_pos].block_page_id(2, fp);
+                self.pool.read_page(pid, ReadBucket::Point, &mut self.stats);
             }
             self.stats.filter_probes += 1;
             self.levels[level][sst_pos].filter_probes += 1;
@@ -846,16 +847,14 @@ impl LsmEngine {
             }
         }
 
-        // Read index block via LRU block cache & binary-search fence pointers.
-        let (index_pid, index_pages, block_opt, steps) = {
+        // Read the index page holding the fence pointer the binary search lands on.
+        let (index_pid, block_opt, steps) = {
             let sst = &self.levels[level][sst_pos];
-            let (blk, st) = sst.find_block_for_key(key);
-            (sst.block_page_id(1, 0), sst.index_pages, blk, st)
+            let (blk, st, ipage) = sst.find_block_for_key(key);
+            (sst.block_page_id(1, ipage), blk, st)
         };
-        if index_pages > 0 {
-            self.pool
-                .read_page(index_pid, ReadBucket::Point, &mut self.stats);
-        }
+        self.pool
+            .read_page(index_pid, ReadBucket::Point, &mut self.stats);
         self.stats.fence_probes += steps;
 
         let Some(blk_idx) = block_opt else {
@@ -1023,10 +1022,8 @@ impl LsmEngine {
                 if !concat && bytes::cmp(&sst.max_key, start_key).is_lt() {
                     continue;
                 }
-                let (blk_opt, steps) = sst.find_first_block_ge(start_key);
-                if sst.index_pages > 0 {
-                    pool.read_page(sst.block_page_id(1, 0), ReadBucket::Scan, stats);
-                }
+                let (blk_opt, steps, ipage) = sst.find_first_block_ge(start_key);
+                pool.read_page(sst.block_page_id(1, ipage), ReadBucket::Scan, stats);
                 stats.fence_probes += steps;
                 let Some(blk_idx) = blk_opt else {
                     continue;

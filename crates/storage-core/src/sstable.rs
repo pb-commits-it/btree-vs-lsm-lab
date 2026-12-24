@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub const DATA_BLOCK_HEADER_BYTES: usize = 16;
 /// Fixed per-entry overhead inside a data block (`key_len:2 + val_len:2 + seq_kind:8 + flags:1`).
 pub const ENTRY_OVERHEAD_BYTES: usize = 13;
+/// Fixed header bytes at the start of an SSTable's first index page.
+pub const INDEX_HEADER_BYTES: usize = 16;
 
 /// Internal versioned entry carrying RocksDB-style `(seq << 8) | kind` ordering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,9 @@ pub struct Sstable {
     pub max_key: Vec<u8>,
     pub data_blocks: Vec<DataBlock>,
     pub fence_pointers: Vec<FencePointer>,
+    /// Index page (0-based, within this table's index pages) holding each fence pointer.
+    /// Entries never straddle a page boundary.
+    pub fence_index_page: Vec<u32>,
     pub index_pages: u32,
     pub filter_pages: u32,
     pub filter: SstFilter,
@@ -133,17 +138,29 @@ impl Sstable {
             });
         }
 
+        // Partitioned index: fence entries (`8 + key` bytes) are packed into 4 KiB index pages
+        // after a 16-byte header, starting a new page when an entry would straddle a boundary.
+        // The table handle keeps the small top-level partition index (first key per index page)
+        // in memory, so a lookup reads exactly the one index page holding the fence it lands on.
         let mut fence_pointers = Vec::with_capacity(data_blocks.len());
-        let mut index_bytes = 16usize;
+        let mut fence_index_page = Vec::with_capacity(data_blocks.len());
+        let mut page = 0u32;
+        let mut used = INDEX_HEADER_BYTES;
         for (idx, blk) in data_blocks.iter().enumerate() {
-            index_bytes += 8 + blk.min_key.len();
+            let eb = 8 + blk.min_key.len();
+            if used + eb > PAGE_SIZE {
+                page += 1;
+                used = 0;
+            }
+            used += eb;
+            fence_index_page.push(page);
             fence_pointers.push(FencePointer {
                 min_key: blk.min_key.clone(),
                 max_key: blk.max_key.clone(),
                 block_idx: idx,
             });
         }
-        let index_pages = index_bytes.div_ceil(PAGE_SIZE) as u32;
+        let index_pages = page + 1;
 
         // Collect unique user keys in deterministic sorted order for filter construction.
         let mut entry_count = 0u32;
@@ -179,6 +196,7 @@ impl Sstable {
                 max_key,
                 data_blocks,
                 fence_pointers,
+                fence_index_page,
                 index_pages,
                 filter_pages,
                 filter,
@@ -215,9 +233,18 @@ impl Sstable {
         ((self.sst_id as u64) << 24) | ((kind_tag as u64) << 20) | (block_idx as u64)
     }
 
+    /// Index page holding fence pointer `fence_idx` (clamped to the last fence).
+    pub fn index_page_of(&self, fence_idx: usize) -> u32 {
+        self.fence_index_page
+            .get(fence_idx.min(self.fence_index_page.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Binary-search fence pointers for the block that could contain `key`.
-    /// Returns `(Option<block_idx>, binary_search_steps)`.
-    pub fn find_block_for_key(&self, key: &[u8]) -> (Option<usize>, u64) {
+    /// Returns `(Option<block_idx>, binary_search_steps, index_page_read)`: the index page is
+    /// the one holding the fence the search lands on (the last fence with `min_key <= key`).
+    pub fn find_block_for_key(&self, key: &[u8]) -> (Option<usize>, u64, u32) {
         let mut lo = 0usize;
         let mut hi = self.fence_pointers.len();
         let mut steps = 0u64;
@@ -231,18 +258,20 @@ impl Sstable {
             }
         }
         if lo == 0 {
-            return (None, steps.max(1));
+            return (None, steps.max(1), self.index_page_of(0));
         }
         let cand = lo - 1;
+        let page = self.index_page_of(cand);
         if bytes::cmp(key, &self.fence_pointers[cand].max_key).is_le() {
-            (Some(cand), steps.max(1))
+            (Some(cand), steps.max(1), page)
         } else {
-            (None, steps.max(1))
+            (None, steps.max(1), page)
         }
     }
 
     /// Binary-search fence pointers for the first block with `max_key >= start_key`.
-    pub fn find_first_block_ge(&self, start_key: &[u8]) -> (Option<usize>, u64) {
+    /// Returns `(Option<block_idx>, binary_search_steps, index_page_read)`.
+    pub fn find_first_block_ge(&self, start_key: &[u8]) -> (Option<usize>, u64, u32) {
         let mut lo = 0usize;
         let mut hi = self.fence_pointers.len();
         let mut steps = 0u64;
@@ -255,10 +284,11 @@ impl Sstable {
                 hi = mid;
             }
         }
+        let page = self.index_page_of(lo);
         if lo < self.fence_pointers.len() {
-            (Some(lo), steps.max(1))
+            (Some(lo), steps.max(1), page)
         } else {
-            (None, steps.max(1))
+            (None, steps.max(1), page)
         }
     }
 

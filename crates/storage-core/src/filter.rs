@@ -4,11 +4,44 @@
 //! Pure safe Rust (`#![forbid(unsafe_code)]`) with Smash-clamped balanced starts
 //! and exact serialized byte budgets.
 
-use crate::model::FilterKind;
+use crate::model::{FilterKind, PAGE_SIZE};
 use crate::rng::{det_exp, hash128, hash64_multi, HASH128_SECOND_SEED_XOR};
 
 /// Fixed serialized filter metadata header in bytes.
 pub const FILTER_HEADER_BYTES: usize = 16;
+
+/// The distinct 4 KiB filter pages (0-based within one SSTable's filter) a probe reads.
+///
+/// The serialized filter is a 16-byte header followed by the bit array (Bloom) or the
+/// row-major packed `r`-bit solution rows (Ribbon). The header fields are kept in the table
+/// handle, so a probe reads only the pages holding the bits it inspects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilterPages {
+    pages: [u32; 16],
+    len: u8,
+}
+
+impl FilterPages {
+    fn insert(&mut self, page: u32) {
+        if self.as_slice().contains(&page) {
+            return;
+        }
+        if (self.len as usize) < self.pages.len() {
+            self.pages[self.len as usize] = page;
+            self.len += 1;
+        }
+    }
+
+    /// Pages in first-touch order.
+    pub fn as_slice(&self) -> &[u32] {
+        &self.pages[..self.len as usize]
+    }
+}
+
+/// Page of the filter's serialized form holding payload byte `byte_idx`.
+fn page_of_payload_byte(byte_idx: usize) -> u32 {
+    ((FILTER_HEADER_BYTES + byte_idx) / PAGE_SIZE) as u32
+}
 
 /// Standard Kirsch-Mitzenmacher double-hashed Bloom filter.
 #[derive(Debug, Clone)]
@@ -57,19 +90,27 @@ impl BloomFilter {
     }
 
     pub fn contains(&self, key: &[u8]) -> bool {
+        self.probe(key).0
+    }
+
+    /// Membership test plus the filter pages it reads: the probe inspects bits in hash order
+    /// and stops at the first zero bit, so only the pages of the inspected bits are read.
+    pub fn probe(&self, key: &[u8]) -> (bool, FilterPages) {
+        let mut pages = FilterPages::default();
         if self.num_bits == 0 {
-            return false;
+            return (false, pages);
         }
         let (h1, h2_raw) = hash128(self.seed, key);
         let h2 = h2_raw | 1;
         for i in 0..self.num_hashes {
             let idx =
                 (h1.wrapping_add((i as u64).wrapping_mul(h2)) % (self.num_bits as u64)) as usize;
+            pages.insert(page_of_payload_byte(idx >> 3));
             if (self.bits[idx >> 3] & (1u8 << (idx & 7))) == 0 {
-                return false;
+                return (false, pages);
             }
         }
-        true
+        (true, pages)
     }
 
     pub fn serialized_bytes(&self) -> usize {
@@ -166,11 +207,27 @@ impl RibbonFilter {
     }
 
     pub fn contains(&self, key: &[u8]) -> bool {
+        self.probe(key).0
+    }
+
+    /// Membership test plus the filter pages it reads. A query XORs the solution rows
+    /// `start + i` for every set coefficient bit `i`; the lowest (`start`) and highest rows are
+    /// always read, and the band is at most `64 * 16` bits wide, so the pages holding the first
+    /// and last row cover exactly the pages read (one, or two when the band straddles a page).
+    pub fn probe(&self, key: &[u8]) -> (bool, FilterPages) {
+        let mut pages = FilterPages::default();
         if self.num_rows == 0 || self.r_bits == 0 {
-            return false;
+            return (false, pages);
         }
         let (start, coeff, rhs) =
             ribbon_row(key, self.num_rows, self.width, self.r_bits, self.seed);
+        let r = self.r_bits as usize;
+        let last_row = start + (63 - coeff.leading_zeros() as usize);
+        let first_page = page_of_payload_byte(start * r / 8);
+        let last_page = page_of_payload_byte(((last_row + 1) * r - 1) / 8);
+        for p in first_page..=last_page {
+            pages.insert(p);
+        }
         let mut acc = 0u16;
         let mut rem = coeff;
         while rem != 0 {
@@ -178,7 +235,7 @@ impl RibbonFilter {
             acc ^= self.solution[start + tz];
             rem &= rem - 1;
         }
-        acc == rhs
+        (acc == rhs, pages)
     }
 
     pub fn serialized_bytes(&self) -> usize {
@@ -351,6 +408,15 @@ impl SstFilter {
             Self::None => true,
             Self::Bloom(b) => b.contains(key),
             Self::Ribbon(r) => r.contains(key),
+        }
+    }
+
+    /// Membership test plus the distinct filter pages the probe reads (none for `None`).
+    pub fn probe(&self, key: &[u8]) -> (bool, FilterPages) {
+        match self {
+            Self::None => (true, FilterPages::default()),
+            Self::Bloom(b) => b.probe(key),
+            Self::Ribbon(r) => r.probe(key),
         }
     }
 
