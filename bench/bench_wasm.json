@@ -1,10 +1,10 @@
 {
   "schema": "btree-vs-lsm-lab/bench/v1",
-  "timestamp_utc": "2026-12-24T12:23:45.821Z",
-  "command": "node tools/bench_wasm.mjs target/bench-first/bench_wasm.json",
+  "timestamp_utc": "2026-12-24T13:59:23.262Z",
+  "command": "node tools/bench_wasm.mjs target/bench-r3/bench_wasm.json",
   "git": {
-    "sha": "4dec37c6962f153121e97de7b548b98d4d45a9c0",
-    "tree": "78ad87415fa5b53a2d57430f8a86cab4c3aca17c",
+    "sha": "62dec088fa63a68595cacaad2cbff415b2bef7de",
+    "tree": "7dc4942df6f597cad75d8e2a4f7c663b3d0e54f7",
     "dirty": false
   },
   "wasm": {
@@ -29,198 +29,198 @@
     "node": "v24.8.0",
     "v8": "13.6.233.10-node.27",
     "loadavg_start": [
-      27.51,
-      27.45,
-      25.12
+      11.97,
+      16.83,
+      24.84
     ],
     "loadavg_end": [
-      26.51,
-      27.24,
-      25.06
+      12.29,
+      16.81,
+      24.8
     ]
   },
   "gpu": "not measured",
   "metrics": {
     "cold_compile_instantiate": {
       "n": 40,
-      "p50_ms": 0.791,
-      "p95_ms": 3.929,
-      "min_ms": 0.659,
-      "max_ms": 4.616,
-      "mean_ms": 1.181,
+      "p50_ms": 0.845,
+      "p95_ms": 3.713,
+      "min_ms": 0.595,
+      "max_ms": 3.799,
+      "mean_ms": 1.018,
       "fresh_process_per_sample": true,
       "compile": {
         "n": 40,
-        "p50_ms": 0.71,
-        "p95_ms": 3.816,
-        "min_ms": 0.597,
-        "max_ms": 4.55,
-        "mean_ms": 1.107
+        "p50_ms": 0.778,
+        "p95_ms": 3.657,
+        "min_ms": 0.538,
+        "max_ms": 3.744,
+        "mean_ms": 0.949
       },
       "instantiate": {
         "n": 40,
-        "p50_ms": 0.064,
-        "p95_ms": 0.114,
-        "min_ms": 0.058,
-        "max_ms": 0.15,
-        "mean_ms": 0.075
+        "p50_ms": 0.067,
+        "p95_ms": 0.087,
+        "min_ms": 0.052,
+        "max_ms": 0.108,
+        "mean_ms": 0.07
       }
     },
     "cold_first_run_three": {
       "n": 40,
-      "p50_ms": 26.513,
-      "p95_ms": 36.21,
-      "min_ms": 19.236,
-      "max_ms": 96.713,
-      "mean_ms": 28.255,
+      "p50_ms": 24.815,
+      "p95_ms": 35.502,
+      "min_ms": 18.748,
+      "max_ms": 43.634,
+      "mean_ms": 26.521,
       "fresh_process_per_sample": true,
       "preset": "random-write-heavy"
     },
     "warm_reinstantiate": {
       "n": 40,
-      "p50_ms": 0.685,
-      "p95_ms": 2.638,
-      "min_ms": 0.388,
-      "max_ms": 8.252,
-      "mean_ms": 1.216,
+      "p50_ms": 0.347,
+      "p95_ms": 0.425,
+      "min_ms": 0.321,
+      "max_ms": 2.229,
+      "mean_ms": 0.411,
       "process_cpu": {
         "n": 40,
-        "p50_ms": 1.578,
-        "p95_ms": 2.179,
-        "min_ms": 1.223,
-        "max_ms": 8.876,
-        "mean_ms": 1.807
+        "p50_ms": 1.116,
+        "p95_ms": 1.398,
+        "min_ms": 1.052,
+        "max_ms": 6.842,
+        "mean_ms": 1.347
       }
     },
     "run_three_preset_4000_ops": {
       "n": 60,
-      "p50_ms": 9.511,
-      "p95_ms": 21.35,
-      "min_ms": 6.33,
-      "max_ms": 22.444,
-      "mean_ms": 12.102,
+      "p50_ms": 8.236,
+      "p95_ms": 15.896,
+      "min_ms": 5.953,
+      "max_ms": 16.842,
+      "mean_ms": 10.035,
       "process_cpu": {
         "n": 60,
-        "p50_ms": 9.884,
-        "p95_ms": 21.639,
-        "min_ms": 6.336,
-        "max_ms": 27.247,
-        "mean_ms": 12.599
+        "p50_ms": 8.388,
+        "p95_ms": 17.628,
+        "min_ms": 5.963,
+        "max_ms": 21.375,
+        "mean_ms": 10.509
       },
       "per_preset": {
         "random-write-heavy": {
           "n": 10,
-          "p50_ms": 9.511,
-          "p95_ms": 14.271,
-          "min_ms": 8.4,
-          "max_ms": 14.271,
-          "mean_ms": 10.001
+          "p50_ms": 8.236,
+          "p95_ms": 10.135,
+          "min_ms": 7.83,
+          "max_ms": 10.135,
+          "mean_ms": 8.589
         },
         "zipfian-point-reads": {
           "n": 10,
-          "p50_ms": 6.926,
-          "p95_ms": 9.875,
-          "min_ms": 6.33,
-          "max_ms": 9.875,
-          "mean_ms": 7.761
+          "p50_ms": 6.15,
+          "p95_ms": 6.912,
+          "min_ms": 5.953,
+          "max_ms": 6.912,
+          "mean_ms": 6.304
         },
         "negative-lookup-storm": {
           "n": 10,
-          "p50_ms": 7.919,
-          "p95_ms": 10.722,
-          "min_ms": 7.386,
-          "max_ms": 10.722,
-          "mean_ms": 8.402
+          "p50_ms": 7.025,
+          "p95_ms": 8.232,
+          "min_ms": 6.714,
+          "max_ms": 8.232,
+          "mean_ms": 7.158
         },
         "range-scan-analytics": {
           "n": 10,
-          "p50_ms": 18.003,
-          "p95_ms": 21.35,
-          "min_ms": 15.585,
-          "max_ms": 21.35,
-          "mean_ms": 18.422
+          "p50_ms": 14.946,
+          "p95_ms": 16.842,
+          "min_ms": 14.363,
+          "max_ms": 16.842,
+          "mean_ms": 15.328
         },
         "tombstone-delete-churn": {
           "n": 10,
-          "p50_ms": 17.783,
-          "p95_ms": 22.444,
-          "min_ms": 15.313,
-          "max_ms": 22.444,
-          "mean_ms": 19.089
+          "p50_ms": 14.468,
+          "p95_ms": 16.049,
+          "min_ms": 13.469,
+          "max_ms": 16.049,
+          "mean_ms": 14.841
         },
         "sequential-bulk-ingest": {
           "n": 10,
-          "p50_ms": 8.79,
-          "p95_ms": 10.907,
-          "min_ms": 7.782,
-          "max_ms": 10.907,
-          "mean_ms": 8.94
+          "p50_ms": 7.67,
+          "p95_ms": 8.761,
+          "min_ms": 7.26,
+          "max_ms": 8.761,
+          "mean_ms": 7.99
         }
       }
     },
     "pareto_sweep_13_plus_3": {
       "n": 30,
-      "p50_ms": 23.017,
-      "p95_ms": 73.408,
-      "min_ms": 17.064,
-      "max_ms": 77.039,
-      "mean_ms": 33.864,
+      "p50_ms": 19.637,
+      "p95_ms": 51.127,
+      "min_ms": 16.086,
+      "max_ms": 51.18,
+      "mean_ms": 28.027,
       "process_cpu": {
         "n": 30,
-        "p50_ms": 23.024,
-        "p95_ms": 74.108,
-        "min_ms": 17.07,
-        "max_ms": 77.549,
-        "mean_ms": 34.164
+        "p50_ms": 20.177,
+        "p95_ms": 51.407,
+        "min_ms": 16.089,
+        "max_ms": 51.552,
+        "mean_ms": 28.258
       },
       "per_preset": {
         "random-write-heavy": {
           "n": 5,
-          "p50_ms": 23.748,
-          "p95_ms": 25.013,
-          "min_ms": 23.017,
-          "max_ms": 25.013,
-          "mean_ms": 23.761
+          "p50_ms": 21.876,
+          "p95_ms": 22.219,
+          "min_ms": 21.468,
+          "max_ms": 22.219,
+          "mean_ms": 21.847
         },
         "zipfian-point-reads": {
           "n": 5,
-          "p50_ms": 17.469,
-          "p95_ms": 20.707,
-          "min_ms": 17.064,
-          "max_ms": 20.707,
-          "mean_ms": 18.246
+          "p50_ms": 16.407,
+          "p95_ms": 16.513,
+          "min_ms": 16.086,
+          "max_ms": 16.513,
+          "mean_ms": 16.338
         },
         "negative-lookup-storm": {
           "n": 5,
-          "p50_ms": 21.227,
-          "p95_ms": 26.35,
-          "min_ms": 19.802,
-          "max_ms": 26.35,
-          "mean_ms": 22.026
+          "p50_ms": 19.174,
+          "p95_ms": 19.637,
+          "min_ms": 18.936,
+          "max_ms": 19.637,
+          "mean_ms": 19.298
         },
         "range-scan-analytics": {
           "n": 5,
-          "p50_ms": 53.852,
-          "p95_ms": 59.772,
-          "min_ms": 48.285,
-          "max_ms": 59.772,
-          "mean_ms": 54.073
+          "p50_ms": 42.424,
+          "p95_ms": 42.722,
+          "min_ms": 41.994,
+          "max_ms": 42.722,
+          "mean_ms": 42.384
         },
         "tombstone-delete-churn": {
           "n": 5,
-          "p50_ms": 62.643,
-          "p95_ms": 77.039,
-          "min_ms": 54.836,
-          "max_ms": 77.039,
-          "mean_ms": 65.029
+          "p50_ms": 50.971,
+          "p95_ms": 51.18,
+          "min_ms": 50.363,
+          "max_ms": 51.18,
+          "mean_ms": 50.864
         },
         "sequential-bulk-ingest": {
           "n": 5,
-          "p50_ms": 20.019,
-          "p95_ms": 22.248,
-          "min_ms": 18.083,
-          "max_ms": 22.248,
-          "mean_ms": 20.047
+          "p50_ms": 17.346,
+          "p95_ms": 17.842,
+          "min_ms": 17.22,
+          "max_ms": 17.842,
+          "mean_ms": 17.428
         }
       }
     }
