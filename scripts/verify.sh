@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
+
+export PATH="${ROOT}/.toolchain/bin:${HOME}/.cargo/bin:${PATH}"
+
+if [ -d "${ROOT}/.github/workflows" ]; then
+  echo "ERROR: .github/workflows must not exist" >&2
+  exit 1
+fi
+
+echo "==> Hygiene checks: forbid unsafe in storage-core"
+if ! grep -q '^#!\[forbid(unsafe_code)\]' "${ROOT}/crates/storage-core/src/lib.rs"; then
+  echo "ERROR: crates/storage-core/src/lib.rs must declare #![forbid(unsafe_code)]" >&2
+  exit 1
+fi
+if grep -rnE '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)' "${ROOT}/crates/storage-core/src"; then
+  echo "ERROR: unsafe code found in crates/storage-core/src" >&2
+  exit 1
+fi
+if grep -rnE '\b(HashMap|HashSet)\b' "${ROOT}/crates/storage-core/src" "${ROOT}/crates/storage-wasm/src"; then
+  echo "ERROR: HashMap/HashSet disallowed; use BTreeMap/BTreeSet for cross-target determinism" >&2
+  exit 1
+fi
+
+if [ -d "${ROOT}/web/src" ]; then
+  echo "==> Hygiene checks: no forbidden DOM sinks in web/src"
+  if grep -rnE '\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|Function)\b' "${ROOT}/web/src"; then
+    echo "ERROR: forbidden DOM/eval sink found in web/src" >&2
+    exit 1
+  fi
+fi
+
+run_rust_checks() {
+  local tc="$1"
+  echo "==> Rust format check (${tc})"
+  cargo "${tc}" fmt --all -- --check
+
+  echo "==> Rust clippy (${tc})"
+  cargo "${tc}" clippy --workspace --all-targets --locked -- -D warnings
+
+  echo "==> Rust workspace tests (${tc})"
+  cargo "${tc}" test --workspace --locked
+
+  echo "==> Rust wasm32-unknown-unknown release build (${tc})"
+  cargo "${tc}" build -p storage-wasm --target wasm32-unknown-unknown --release --locked
+}
+
+if ! command -v rustup >/dev/null 2>&1; then
+  echo "ERROR: rustup is required for MSRV 1.85.0 + stable verification" >&2
+  exit 1
+fi
+
+if ! rustup toolchain list | grep -q '^1\.85\.0'; then
+  echo "ERROR: pinned MSRV toolchain 1.85.0 is not installed" >&2
+  exit 1
+fi
+
+if ! rustup toolchain list | grep -q '^stable'; then
+  echo "ERROR: stable Rust toolchain is not installed" >&2
+  exit 1
+fi
+
+run_rust_checks "+1.85.0"
+run_rust_checks "+stable"
+
+echo "verify.sh: ALL CHECKS PASSED"
