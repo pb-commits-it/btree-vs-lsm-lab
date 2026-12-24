@@ -48,6 +48,7 @@ for (const name of [
   "lab_run_three",
   "lab_run_pareto",
   "lab_probe_filter",
+  "lab_probe_key",
   "lab_decode_url",
   "lab_live_allocations",
 ]) {
@@ -266,6 +267,19 @@ function fuzzPass(verbose) {
     [[0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff], "INVALID_PROBE_KEYS"],
   ]) {
     expectError(`probe ${args}`, noTrap("probe", () => take(x.lab_probe_filter(...args))), code);
+  }
+  // Single-key probe: bad pointers and caps give structured errors; a present key is "maybe".
+  expectError("probe_key untracked ptr", noTrap("probe_key", () => take(x.lab_probe_key(1000, 100, 10, 1, 16, 16))), "BAD_POINTER");
+  expectError("probe_key empty key", noTrap("probe_key", () => take(x.lab_probe_key(1000, 100, 10, 1, 0, 0))), "INVALID_PROBE_KEY");
+  {
+    const kp = x.alloc(16);
+    new Uint8Array(x.memory.buffer, kp, 16).set(enc.encode("k000000000000042"));
+    expectError("probe_key bpk", noTrap("probe_key", () => take(x.lab_probe_key(1000, 100, 17, 1, kp, 16))), "INVALID_BPK");
+    expectError("probe_key overrun", noTrap("probe_key", () => take(x.lab_probe_key(1000, 100, 10, 1, kp, 17))), "BAD_POINTER");
+    const pk = noTrap("probe_key", () => take(x.lab_probe_key(1000, 100000, 10, 42, kp, 16)));
+    check(pk?.ok && pk.data.in_set && pk.data.verdicts.every((v) => v.maybe && !v.false_positive), "probe_key: inserted key is maybe for every filter");
+    check(pk?.ok && pk.data.bloom_fp_examples.length === 3 && pk.data.ribbon_fp_examples.length === 3, "probe_key: 3 example false positives per filter");
+    x.dealloc(kp, 16);
   }
   const maxProbe = noTrap("probe max", () => take(x.lab_probe_filter(10000, 100000, 16, 0xffffffff)));
   check(maxProbe?.ok, "probe at caps (10,000 keys / 100,000 probes) ok");

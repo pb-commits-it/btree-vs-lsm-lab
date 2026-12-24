@@ -72,8 +72,105 @@ export interface EngineResult {
   saf: number;
   filter_fpr: number | null;
   tree_height: number;
-  sstables: unknown[];
+  btree_pages: BTreePageInfo[];
+  sstables: SstInfo[];
   level_pages: number[];
+}
+
+/** One 4,096-byte slotted B+Tree page at the end of the trace. */
+export interface BTreePageInfo {
+  page_id: number;
+  level: number;
+  slot_count: number;
+  live_bytes: number;
+  dead_bytes: number;
+  free_bytes: number;
+  split_count: number;
+  read_heat: number;
+  write_heat: number;
+  min_key: string;
+  max_key: string;
+}
+
+/** One immutable SSTable at the end of the trace. */
+export interface SstInfo {
+  sst_id: number;
+  level: number;
+  data_pages: number;
+  index_pages: number;
+  filter_pages: number;
+  total_pages: number;
+  entry_count: number;
+  live_entries: number;
+  obsolete_entries: number;
+  tombstone_entries: number;
+  live_bytes: number;
+  obsolete_bytes: number;
+  tombstone_bytes: number;
+  filter_bytes: number;
+  filter_kind: FilterKind;
+  filter_fpr_theoretical: number;
+  filter_probes: number;
+  filter_false_positives: number;
+  min_key: string;
+  max_key: string;
+  fence_sample: string[];
+}
+
+/** Split, flush or compaction recorded during the trace. */
+export interface StorageEvent {
+  op_idx: number;
+  engine: EngineKind;
+  kind: string;
+  src_level: number;
+  dst_level: number;
+  inputs: number;
+  outputs: number;
+  pages_read: number;
+  pages_written: number;
+  keys_in: number;
+  keys_out: number;
+  tombstones_dropped: number;
+  detail: string;
+}
+
+export interface FilterProbeStats {
+  kind: FilterKind;
+  serialized_bytes: number;
+  false_positives: number;
+  false_negatives: number;
+  empirical_fpr: number;
+  theoretical_fpr: number;
+  ribbon_width: number;
+  ribbon_r_bits: number;
+  ribbon_solve_failed: boolean;
+}
+
+export interface FilterProbeResult {
+  n_keys: number;
+  n_probes: number;
+  bits_per_key: number;
+  seed: number;
+  filters: FilterProbeStats[];
+  bloom_over_ribbon: number | null;
+}
+
+export interface KeyVerdict {
+  kind: FilterKind;
+  maybe: boolean;
+  false_positive: boolean;
+}
+
+export interface KeyProbeResult {
+  key: string;
+  n_keys: number;
+  n_probes: number;
+  bits_per_key: number;
+  seed: number;
+  in_set: boolean;
+  verdicts: KeyVerdict[];
+  bloom_fp_examples: string[];
+  ribbon_fp_examples: string[];
 }
 
 export interface EngineFrameMetrics {
@@ -100,6 +197,7 @@ export interface LabRunResult {
   leveled: EngineResult;
   tiered: EngineResult;
   frames: ScrubFrame[];
+  events: StorageEvent[];
   digest_sha256: string;
 }
 

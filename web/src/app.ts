@@ -4,6 +4,7 @@
 import { LabCallError, LabWasm } from "./wasm_bridge.js";
 import { MNAME, PROJ, ParetoChart, fmt, metricName, rafValue, type PointGroup } from "./pareto_svg.js";
 import { drawTrace } from "./trace_svg.js";
+import { Inspectors, TABS, type TabName } from "./inspectors.js";
 import {
   ENGINES,
   ENGINE_KEYS,
@@ -18,7 +19,7 @@ import {
 
 const DEFAULT_PRESET = "range-scan-analytics";
 /** Page-level URL keys; every other key belongs to the config codec in storage-core. */
-const PAGE_KEYS = new Set(["theme", "still", "y", "preset", "view", "log", "raf"]);
+const PAGE_KEYS = new Set(["theme", "still", "y", "preset", "view", "log", "raf", "tab"]);
 const THEME_KEY = "bvl-theme";
 const FRAME_MS = 55;
 
@@ -54,6 +55,7 @@ interface State {
   frame: number;
   timer: number | null;
   rafAvail: { point: boolean; scan: boolean };
+  custom: boolean;
 }
 
 const root = document.documentElement;
@@ -75,9 +77,11 @@ const st: State = {
   frame: 47,
   timer: null,
   rafAvail: { point: false, scan: false },
+  custom: false,
 };
 
 let chart: ParetoChart;
+let insp: Inspectors | null = null;
 
 function announce(msg: string): void {
   const a = $("announcer");
@@ -143,6 +147,7 @@ function writeUrl(): void {
   if (st.proj !== defaultProj(st.config)) out.push(`view=${st.proj}`);
   if (st.log) out.push("log=1");
   if (st.raf !== defaultRaf()) out.push(`raf=${st.raf}`);
+  if (insp && insp.activeTab !== "pages") out.push(`tab=${insp.activeTab}`);
   try {
     out.push(st.wasm.encodeUrl(st.config));
   } catch (e) {
@@ -336,9 +341,9 @@ function renderAll(): void {
 
 // ------------------------------------------------------------------ running
 
-async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean }): Promise<void> {
+async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean }): Promise<boolean> {
   const wasm = st.wasm;
-  if (!wasm) return;
+  if (!wasm) return false;
   stopReplay();
   setState(st.bundle ? "busy" : "loading");
   const rs = $("run-status");
@@ -355,7 +360,7 @@ async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean
     bundle = { preset, config: cfg, run: runRes, pareto, runMs: t1 - t0, sweepMs: t2 - t1 };
   } catch (e) {
     showFatal(e);
-    return;
+    return false;
   }
   st.bundle = bundle;
   st.config = cfg;
@@ -382,7 +387,11 @@ async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean
   h(meta, "b", null, `n ${int(bundle.run.ops_executed)}`);
   meta.appendChild(document.createTextNode(` · seed ${cfg.seed} · ${int(bundle.pareto.live_keys)} live keys`));
   renderAll();
+  syncPresetSelect(cfg, preset);
+  insp?.update(bundle);
   writeUrl();
+  document.body.setAttribute("data-digest", bundle.run.digest_sha256);
+  document.body.setAttribute("data-wal", cfg.wal_enabled ? "1" : "0");
   document.body.setAttribute("data-preset", cfg.preset_slug);
   document.body.setAttribute("data-ready", "1");
   const lows = (["waf", "raf", "saf"] as const).map((m) => {
@@ -399,7 +408,26 @@ async function run(cfg: LabConfig, preset: PresetMeta, opts: { keepView: boolean
     return best ? `lowest ${m.toUpperCase()} ${ENGINES[best].name} ${fmt(bv)}` : "";
   });
   const fN = document.body.getAttribute("data-frontier")?.split(",").filter(Boolean).length ?? 0;
-  announce(`${preset.name}: ${bundle.pareto.points.length} configurations, ${fN} on the ${$("proj-label").textContent} frontier; ${lows.filter(Boolean).join(", ")}.`);
+  announce(`${preset.name}${st.custom ? " (custom mix)" : ""}: ${bundle.pareto.points.length} configurations, ${fN} on the ${$("proj-label").textContent} frontier; ${lows.filter(Boolean).join(", ")}.`);
+  return true;
+}
+
+/** Show "Custom mix" in the workload menu when the run differs from its preset. */
+function syncPresetSelect(cfg: LabConfig, preset: PresetMeta): void {
+  const select = $("preset") as HTMLSelectElement;
+  st.custom = JSON.stringify(cfg) !== JSON.stringify(preset.config);
+  let opt = select.querySelector<HTMLOptionElement>('option[value="custom"]');
+  if (st.custom) {
+    if (!opt) {
+      opt = h(select, "option", null, "");
+      opt.value = "custom";
+    }
+    opt.textContent = `Custom mix · ${preset.name}`;
+    select.value = "custom";
+  } else {
+    opt?.remove();
+    select.value = preset.slug;
+  }
 }
 
 // ------------------------------------------------------------------ replay
@@ -494,6 +522,7 @@ function wireTheme(): void {
 function wireControls(): void {
   const select = $("preset") as HTMLSelectElement;
   select.addEventListener("change", () => {
+    if (select.value === "custom") return;
     const p = st.presets.find((x) => x.slug === select.value);
     if (p) {
       showNotice(null);
@@ -636,6 +665,15 @@ async function main(): Promise<void> {
     }
   }
   select.value = preset.slug;
+  insp = new Inspectors({
+    wasm: () => st.wasm,
+    bundle: () => st.bundle,
+    run: (c) => run(c, st.presets.find((p) => p.slug === c.preset_slug) ?? st.preset ?? preset, { keepView: true }),
+    announce,
+    onTab: () => writeUrl(),
+  });
+  const tab = params.get("tab");
+  if (tab && (TABS as readonly string[]).includes(tab)) insp.select(tab as TabName, false);
   const view = params.get("view");
   const keepView = view === "wr" || view === "ws" || view === "rs" || params.has("raf") || params.get("log") === "1";
   st.log = params.get("log") === "1";

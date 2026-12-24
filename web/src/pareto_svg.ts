@@ -237,6 +237,42 @@ function overlap(a: Box, b: Box): boolean {
   return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 }
 
+interface Seg {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+function pad(b: Box, p: number): Box {
+  return { x: b.x - p, y: b.y - p, w: b.w + 2 * p, h: b.h + 2 * p };
+}
+
+/** Does the segment cross or touch the box? (Liang-Barsky clip.) */
+export function segHitsBox(s: Seg, b: Box): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = s.x2 - s.x1;
+  const dy = s.y2 - s.y1;
+  const edges: [number, number][] = [
+    [-dx, s.x1 - b.x],
+    [dx, b.x + b.w - s.x1],
+    [-dy, s.y1 - b.y],
+    [dy, b.y + b.h - s.y1],
+  ];
+  for (const [pp, q] of edges) {
+    if (pp === 0) {
+      if (q < 0) return false;
+    } else {
+      const t = q / pp;
+      if (pp < 0) t0 = Math.max(t0, t);
+      else t1 = Math.min(t1, t);
+      if (t0 > t1) return false;
+    }
+  }
+  return true;
+}
+
 function clearSvg(svg: SVGSVGElement): void {
   for (const n of Array.from(svg.childNodes)) {
     if (n.nodeName !== "title" && n.nodeName !== "desc") svg.removeChild(n);
@@ -562,15 +598,27 @@ export class ParetoChart {
       el(node, "path", { d: shapePath(shape, g.cx, g.cy, g.r + 4.5), class: g.active && hi ? "m-ring" : "pt-ring" });
       const cls = g.active ? `m-active${hi ? " hi" : ""}` : `m-sweep${g.nd3 ? " nd" : ""}${hi ? " hi" : ""}`;
       el(node, "path", { d: shapePath(shape, g.cx, g.cy, g.r), class: cls });
-      if (g.members.length > 1) {
-        const t = `×${g.members.length}`;
-        const bw = t.length * 6.3 + 4;
-        const bx = g.cx + g.r * 0.7 + 1;
-        const by = g.cy - g.r * 0.7 - 12;
-        el(node, "rect", { x: bx, y: by, width: bw, height: 12, class: "badge-bg" });
-        el(node, "text", { x: bx + 2, y: by + 9.5, class: "t-badge" }, t);
-      }
       this.nodes.set(g.key, node);
+    }
+    // "×k" badges: candidate boxes around the marker (top-right preferred). Labels are placed
+    // first; each badge then takes the first spot that no label box or leader line touches.
+    const badgeCands = new Map<string, Box[]>();
+    for (const g of groups) {
+      if (g.members.length < 2) continue;
+      const bw = `×${g.members.length}`.length * 6.3 + 4;
+      const o = g.r * 0.7 + 1;
+      badgeCands.set(g.key, [
+        { x: g.cx + o, y: g.cy - o - 12, w: bw, h: 12 },
+        { x: g.cx - o - bw, y: g.cy - o - 12, w: bw, h: 12 },
+        { x: g.cx + o, y: g.cy + o, w: bw, h: 12 },
+        { x: g.cx - o - bw, y: g.cy + o, w: bw, h: 12 },
+        { x: g.cx + g.r + 3, y: g.cy - 6, w: bw, h: 12 },
+        { x: g.cx - g.r - 3 - bw, y: g.cy - 6, w: bw, h: 12 },
+        { x: g.cx - bw / 2, y: g.cy - g.r - 15, w: bw, h: 12 },
+        { x: g.cx - bw / 2, y: g.cy + g.r + 3, w: bw, h: 12 },
+        { x: g.cx + o + 6, y: g.cy - o - 20, w: bw, h: 12 },
+        { x: g.cx - o - bw - 6, y: g.cy - o - 20, w: bw, h: 12 },
+      ]);
     }
 
     // Labels for the active engines, the frontier count, and highlighted sweep variants.
@@ -579,6 +627,15 @@ export class ParetoChart {
     const inside = (b: Box) => b.x >= bounds.x && b.y >= bounds.y && b.x + b.w <= bounds.x + bounds.w && b.y + b.h <= bounds.y + bounds.h;
     const obst: (Box & { active: boolean })[] = groups.map((g) => ({ x: g.cx - g.r, y: g.cy - g.r, w: 2 * g.r, h: 2 * g.r, active: g.active }));
     const placed: Box[] = [];
+    const leaders: Seg[] = [];
+    const leaderOf = (g: PointGroup, b: Box): Seg => {
+      const ax = Math.max(b.x, Math.min(g.cx, b.x + b.w));
+      const ay = Math.max(b.y, Math.min(g.cy, b.y + b.h));
+      const dx = ax - g.cx;
+      const dy = ay - g.cy;
+      const dl = Math.sqrt(dx * dx + dy * dy) || 1;
+      return { x1: g.cx + (dx / dl) * (g.r + 2), y1: g.cy + (dy / dl) * (g.r + 2), x2: ax, y2: ay };
+    };
     const place = (g: PointGroup, w: number, h: number, dist: number, dirs: number[][]): Box => {
       let best: Box = { x: g.cx, y: g.cy, w, h };
       let bestS = Infinity;
@@ -591,6 +648,7 @@ export class ParetoChart {
         let s = idx * 2 + (inside(b) ? 0 : 1000);
         const bp = { x: b.x - 3, y: b.y - 3, w: b.w + 6, h: b.h + 6 };
         for (const o of placed) if (overlap(bp, o)) s += 200;
+        for (const o of leaders) if (segHitsBox(o, b)) s += 120;
         for (const o of segs) if (overlap(b, o)) s += 25;
         for (const o of obst) if (overlap(b, o)) s += o.active ? 60 : 30;
         if (s < bestS) {
@@ -626,13 +684,10 @@ export class ParetoChart {
       const w = Math.max(name.length * 7.6, vals.length * 6.7) + 10;
       const b = place(g, w, 32, mob ? 10 : 16, DIRS);
       placed.push(b);
-      const ax = Math.max(b.x, Math.min(g.cx, b.x + b.w));
-      const ay = Math.max(b.y, Math.min(g.cy, b.y + b.h));
-      const dx = ax - g.cx;
-      const dy = ay - g.cy;
-      const dl = Math.sqrt(dx * dx + dy * dy) || 1;
+      const ld = leaderOf(g, b);
+      leaders.push(ld);
       const hi = opts.hi === g.engine;
-      el(labels, "line", { x1: g.cx + (dx / dl) * (g.r + 2), y1: g.cy + (dy / dl) * (g.r + 2), x2: ax, y2: ay, class: `leader${hi ? " hi" : ""}` });
+      el(labels, "line", { ...ld, class: `leader${hi ? " hi" : ""}` });
       el(labels, "rect", { x: b.x, y: b.y, width: b.w, height: b.h, class: "label-bg" });
       el(labels, "text", { x: b.x + 5, y: b.y + 13, class: "t-name" }, name);
       el(labels, "text", { x: b.x + 5, y: b.y + 27, class: hi ? "t-verm-b" : "t-val" }, vals);
@@ -645,6 +700,34 @@ export class ParetoChart {
         placed.push(b);
         el(labels, "text", { x: b.x + 3, y: b.y + 10, class: "t-verm" }, t);
       }
+    }
+
+    const placedBadges: Box[] = [];
+    for (const g of groups) {
+      const cands = badgeCands.get(g.key);
+      const node = this.nodes.get(g.key);
+      if (!cands || !node) continue;
+      const score = (b: Box, i: number) => {
+        let sc = i;
+        if (!inside(b)) sc += 40;
+        for (const o of placed) if (overlap(b, o)) sc += 100;
+        for (const o of leaders) if (segHitsBox(o, pad(b, 1.5))) sc += 100;
+        for (const o of obst) if (overlap(b, o)) sc += 10;
+        for (const o of placedBadges) if (overlap(pad(b, 1), o)) sc += 100;
+        return sc;
+      };
+      let best = cands[0] as Box;
+      let bestS = Infinity;
+      cands.forEach((b, i) => {
+        const sc = score(b, i);
+        if (sc < bestS) {
+          bestS = sc;
+          best = b;
+        }
+      });
+      placedBadges.push(best);
+      el(node, "rect", { x: best.x, y: best.y, width: best.w, height: best.h, class: "badge-bg" });
+      el(node, "text", { x: best.x + 2, y: best.y + 9.5, class: "t-badge" }, `×${g.members.length}`);
     }
 
     // Keep focus and selection across re-renders.

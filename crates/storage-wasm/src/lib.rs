@@ -255,6 +255,24 @@ pub fn probe_filter_json(n_keys: u32, n_probes: u32, bits_per_key: u32, seed: u3
     ))
 }
 
+/// JSON for `lab_probe_key`: one key (raw UTF-8 bytes) against the probe filters.
+pub fn probe_key_json(
+    n_keys: u32,
+    n_probes: u32,
+    bits_per_key: u32,
+    seed: u32,
+    key: &[u8],
+) -> String {
+    let bpk = u8::try_from(bits_per_key).unwrap_or(u8::MAX);
+    envelope(storage_core::probe::probe_key(
+        n_keys,
+        n_probes,
+        bpk,
+        seed as u64,
+        key,
+    ))
+}
+
 /// JSON for `lab_decode_url` given raw input bytes.
 pub fn decode_url_json(input: Vec<u8>) -> String {
     envelope(utf8(input).and_then(|s| storage_core::url_codec::decode(&s)))
@@ -368,6 +386,25 @@ pub extern "C" fn lab_probe_filter(
     respond(probe_filter_json(n_keys, n_probes, bits_per_key, seed))
 }
 
+/// Single-key Filter Lab probe: does None / Bloom / Ribbon say "maybe" for this key?
+// SAFETY: `#[no_mangle]` only pins a unique `lab_`-prefixed symbol name; the key range is
+// validated against the registry in `read_input` before it is read.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn lab_probe_key(
+    n_keys: u32,
+    n_probes: u32,
+    bits_per_key: u32,
+    seed: u32,
+    key_ptr: u32,
+    key_len: u32,
+) -> u64 {
+    respond(match read_input(key_ptr as usize, key_len as usize) {
+        Ok(bytes) => probe_key_json(n_keys, n_probes, bits_per_key, seed, &bytes),
+        Err(e) => error_json(&e),
+    })
+}
+
 /// Decode a URL query string into a validated `LabConfig`.
 // SAFETY: `#[no_mangle]` only pins a unique `lab_`-prefixed symbol name; the input range is
 // validated against the registry in `read_input` before it is read.
@@ -452,6 +489,14 @@ mod tests {
         ));
         assert!(is_err_code(
             &probe_filter_json(10, 10, 300, 1),
+            "INVALID_BPK"
+        ));
+        assert!(is_err_code(
+            &probe_key_json(10, 10, 10, 1, b""),
+            "INVALID_PROBE_KEY"
+        ));
+        assert!(is_err_code(
+            &probe_key_json(10, 10, 300, 1, b"k1"),
             "INVALID_BPK"
         ));
     }

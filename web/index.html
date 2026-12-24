@@ -29,7 +29,8 @@
     <nav class="nav" aria-label="Page">
       <a href="#frontier">Frontier</a>
       <a href="#trace">Trace</a>
-      <a href="#method">Method</a>
+      <a href="#inspect">Inspect</a>
+      <button id="method-open" class="btn nav-btn" type="button" aria-haspopup="dialog" aria-controls="method-dialog" aria-expanded="false">Method</button>
       <button id="theme-toggle" class="btn theme-btn" type="button" aria-label="Switch to night theme">
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.8 A6.2 6.2 0 0 1 8 14.2 Z" fill="currentColor"/></svg>
         <span class="tlabel" id="theme-label">Night</span>
@@ -130,18 +131,163 @@
       </div>
     </section>
 
-    <section class="sec" id="method" aria-labelledby="method-title">
-      <div class="sec-k"><b>01</b>Method</div>
-      <div>
-        <h2 id="method-title">What the three numbers count.</h2>
-        <dl class="defs">
-          <div><dt>WAF</dt><dd>Physical bytes written to 4 KiB pages divided by the logical key and value bytes the workload wrote. Page writebacks, splits, flushes and compactions all count. The write-ahead log is off unless the configuration turns it on; the chart footnote says which.</dd></div>
-          <div><dt>RAF</dt><dd>4 KiB pages read from disk per foreground operation, after the engine's own 32-page LRU buffer. <b>point</b> divides pages read by GETs by the number of GETs; <b>scan</b> does the same for range SCANs. A workload without GETs has no point RAF, and one without SCANs has no scan RAF.</dd></div>
-          <div><dt>SAF</dt><dd>Bytes held on disk at the end of the trace divided by the live logical bytes: dead versions, tombstones, half-empty leaves and filter and index blocks all add to it.</dd></div>
-          <div><dt>Frontier</dt><dd>A configuration is on the 2D frontier when no other configuration is at least as good on both plotted axes and better on one. The tinted markers are non-dominated on all three costs at once. Every engine run is checked against a reference ordered map on every read.</dd></div>
-        </dl>
+    <section class="sec insp" id="inspect" aria-labelledby="inspect-title">
+      <div class="sec-k"><b>01</b>Inspect</div>
+      <div class="insp-body">
+        <h2 id="inspect-title">Inside the three engines.</h2>
+        <p class="insp-sub" id="insp-sub">The run above, page by page: what each engine holds on disk, what its filters cost, and every split, flush and compaction it paid for.</p>
+        <div class="tabs" role="tablist" aria-label="Inspectors" id="insp-tabs">
+          <button class="tab" type="button" role="tab" id="tab-pages" aria-controls="panel-pages" aria-selected="true" tabindex="0"><span class="tab-n" aria-hidden="true">A</span><span>Pages<span class="tab-long"> &amp; SSTables</span></span></button>
+          <button class="tab" type="button" role="tab" id="tab-filter" aria-controls="panel-filter" aria-selected="false" tabindex="-1"><span class="tab-n" aria-hidden="true">B</span><span>Filter<span class="tab-long"> lab</span></span></button>
+          <button class="tab" type="button" role="tab" id="tab-mixer" aria-controls="panel-mixer" aria-selected="false" tabindex="-1"><span class="tab-n" aria-hidden="true">C</span><span>Mixer<span class="tab-long"> · workload &amp; engines</span></span></button>
+          <button class="tab" type="button" role="tab" id="tab-ledger" aria-controls="panel-ledger" aria-selected="false" tabindex="-1"><span class="tab-n" aria-hidden="true">D</span><span>Ledger<span class="tab-long"> · splits &amp; compactions</span></span></button>
+        </div>
+
+        <div class="panel" role="tabpanel" id="panel-pages" aria-labelledby="tab-pages" tabindex="0">
+          <div class="pnl-head">
+            <p class="pnl-lede" id="hm-lede">One square per 4 KiB page at the end of the trace.</p>
+            <div class="hm-legend" aria-hidden="true">
+              <span><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" class="hm-cell"/><rect x="1.5" y="5" width="9" height="5.5" class="hm-live"/></svg>live bytes</span>
+              <span><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" class="hm-cell"/><rect x="1.5" y="6" width="9" height="4.5" class="hm-dead"/></svg>dead · obsolete · tombstone</span>
+              <span><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" class="hm-cell"/></svg>free</span>
+              <span><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" class="hm-cell"/><rect x="3.5" y="3.5" width="5" height="5" class="hm-index"/></svg>index page</span>
+              <span><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" class="hm-cell"/><path d="M1.5 7.5 L7.5 1.5 M1.5 10.5 L10.5 1.5 M4.5 10.5 L10.5 4.5" class="hm-hatch"/></svg>filter page</span>
+              <span><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" class="hm-sel"/></svg>selected</span>
+            </div>
+          </div>
+          <div class="hm-grid">
+            <div class="hm-wrap" id="hm-wrap">
+              <svg id="hm-svg" class="hm-svg" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"></svg>
+              <div id="hm-map" class="hm-map" role="listbox" tabindex="0" aria-label="Pages and SSTables of the three engines" aria-describedby="hm-help" aria-activedescendant="hm-opt"><div id="hm-opt" class="sr" role="option" aria-selected="true">No run yet</div></div>
+            </div>
+            <div class="hm-detail">
+              <h3 id="hm-title">Selected</h3>
+              <table class="kv" id="hm-table" aria-labelledby="hm-title"><tbody id="hm-body"></tbody></table>
+            </div>
+          </div>
+          <p class="note" id="hm-help">Click a square, or focus the map and use the arrow keys (Up and Down change row, Page Up and Page Down change engine, Home and End jump to the ends). Data pages of an SSTable show the table's average fill.</p>
+        </div>
+
+        <div class="panel" role="tabpanel" id="panel-filter" aria-labelledby="tab-filter" tabindex="0" hidden>
+          <div class="pnl-head">
+            <p class="pnl-lede">How often a filter answers "maybe" for a key that is not there. Each "maybe" on an absent key costs the LSM one wasted 4 KiB data-block read; with no filter every lookup reads the block.</p>
+          </div>
+          <div class="fl-ctl">
+            <label class="fld-inline" for="fl-n"><span class="ctl-lab">Keys</span><input id="fl-n" class="num-in" type="number" inputmode="numeric" min="1" max="10000" step="1" value="1000"></label>
+            <label class="fld-inline" for="fl-q"><span class="ctl-lab">Absent probes</span>
+              <select id="fl-q" class="select select-sm"><option value="10000">10,000</option><option value="50000" selected>50,000</option><option value="100000">100,000</option></select>
+            </label>
+            <button id="fl-run" class="btn" type="button">Measure</button>
+            <span class="mono fl-meta" id="fl-meta"></span>
+          </div>
+          <p class="annot-err" id="fl-err" role="alert" hidden></p>
+          <div class="fl-grid">
+            <div>
+              <div class="fl-wrap" id="fl-wrap"><svg id="fl-svg" role="img" aria-labelledby="fl-title fl-desc" xmlns="http://www.w3.org/2000/svg"><title id="fl-title">Measured false-positive rate by bits per key</title><desc id="fl-desc">Not measured yet.</desc></svg></div>
+              <div class="legend fl-legend" aria-hidden="true">
+                <span><svg viewBox="0 0 22 10"><path d="M1 5 H21" class="fl-bloom"/><rect x="8" y="2" width="6" height="6" class="fl-bloom-m"/></svg>Bloom measured</span>
+                <span><svg viewBox="0 0 22 10"><path d="M1 5 H21" class="fl-bloom-th"/></svg>Bloom (1 − e^(−kn/m))^k</span>
+                <span><svg viewBox="0 0 22 10"><path d="M1 5 H21" class="fl-ribbon"/><circle cx="11" cy="5" r="3" class="fl-ribbon-m"/></svg>Ribbon measured</span>
+                <span><svg viewBox="0 0 22 10"><path d="M1 5 H21" class="fl-ribbon-th"/></svg>Ribbon 2^−r</span>
+                <span><svg viewBox="0 0 22 10"><circle cx="11" cy="5" r="3" class="fl-zero-m"/></svg>0 false positives</span>
+              </div>
+            </div>
+            <div class="fl-probe">
+              <h3>Probe one key</h3>
+              <form id="fp-form" class="fp-form" novalidate>
+                <label class="fld-inline fp-key" for="fp-key"><span class="ctl-lab">Key</span><input id="fp-key" class="txt-in" type="text" maxlength="64" spellcheck="false" autocomplete="off" value="k000000000000777"></label>
+                <label class="fld-inline" for="fp-bpk"><span class="ctl-lab">Bits/key</span><select id="fp-bpk" class="select select-sm"></select></label>
+                <button class="btn btn-primary" type="submit" id="fp-run">Probe</button>
+              </form>
+              <p class="note fp-hint">Inserted keys are the even ids <code>k000000000000000</code>, <code>k000000000000002</code>, …; odd ids are absent. A bare number is read as that id.</p>
+              <div id="fp-out" class="fp-out" role="status"></div>
+              <div id="fp-ex" class="fp-ex"></div>
+            </div>
+          </div>
+          <div class="tbl-scroll" role="region" aria-labelledby="fl-cap" tabindex="0">
+            <table class="data" id="fl-table">
+              <caption id="fl-cap" class="cap-left">Measured and theoretical rates per bits per key</caption>
+              <thead><tr><th scope="col">Bits/key</th><th scope="col">Bloom FP</th><th scope="col">Bloom FPR</th><th scope="col">Bloom theory</th><th scope="col">Ribbon FP</th><th scope="col">Ribbon FPR</th><th scope="col">2^−r</th><th scope="col">Bytes B / R</th></tr></thead>
+              <tbody id="fl-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel" role="tabpanel" id="panel-mixer" aria-labelledby="tab-mixer" tabindex="0" hidden>
+          <div class="pnl-head">
+            <p class="pnl-lede">Change the trace and the engines, then run all three again. The WebAssembly module checks every value; a rejected value is named below and nothing runs.</p>
+          </div>
+          <form id="mx-form" class="mx-form" novalidate>
+            <fieldset class="mx-set" id="mx-work"><legend>Workload</legend></fieldset>
+            <fieldset class="mx-set" id="mx-eng"><legend>Engines</legend></fieldset>
+            <div class="mx-actions">
+              <button class="btn btn-primary" type="submit" id="mx-run">Run this mix</button>
+              <button class="btn" type="button" id="mx-reset">Reset to workload</button>
+              <button class="btn" type="button" id="mx-copy">Copy seed URL</button>
+              <span class="mono mx-status" id="mx-status" role="status"></span>
+            </div>
+          </form>
+          <div class="err-box mx-err" id="mx-err" role="alert" hidden></div>
+          <div class="mx-url" id="mx-url-box" hidden>
+            <label for="mx-url"><span class="ctl-lab">Seed URL</span> <span class="note-i">Clipboard unavailable: select and copy this address.</span></label>
+            <input id="mx-url" class="txt-in" type="text" readonly>
+          </div>
+          <p class="note mono" id="mx-digest"></p>
+        </div>
+
+        <div class="panel" role="tabpanel" id="panel-ledger" aria-labelledby="tab-ledger" tabindex="0" hidden>
+          <div class="pnl-head">
+            <p class="pnl-lede" id="lg-lede">Every split, flush and compaction in the order it happened, with its page cost.</p>
+          </div>
+          <div class="fl-ctl">
+            <label class="fld-inline" for="lg-eng"><span class="ctl-lab">Engine</span>
+              <select id="lg-eng" class="select select-sm"><option value="all">All engines</option><option value="btree">B+Tree</option><option value="leveled">Leveled</option><option value="tiered">Tiered</option></select>
+            </label>
+            <div class="pager" role="group" aria-label="Ledger pages">
+              <button class="btn" type="button" id="lg-prev">Previous</button>
+              <span class="mono pager-pos" id="lg-pos"></span>
+              <button class="btn" type="button" id="lg-next">Next</button>
+            </div>
+            <button class="btn" type="button" id="lg-export">Export JSON</button>
+          </div>
+          <div class="tbl-scroll" role="region" aria-labelledby="lg-cap" tabindex="0">
+            <table class="data ledger" id="lg-table">
+              <caption id="lg-cap" class="cap-left">Ledger</caption>
+              <thead><tr><th scope="col">Op</th><th scope="col">Engine</th><th scope="col">Event</th><th scope="col">Levels</th><th scope="col" class="lg-runs">Runs in → out</th><th scope="col"><span class="h-long">Pages </span>read</th><th scope="col"><span class="h-long">Pages </span>written</th><th scope="col">Tombst.<span class="h-long"> dropped</span></th><th scope="col" class="lg-detail">Detail</th></tr></thead>
+              <tbody id="lg-body"></tbody>
+            </table>
+          </div>
+          <p class="note" id="lg-note"></p>
+        </div>
       </div>
     </section>
+
+    <dialog id="method-dialog" class="mdrawer" aria-labelledby="method-title">
+      <div class="drawer-hdr">
+        <h2 id="method-title">Method</h2>
+        <button id="method-close" class="btn" type="button">Close</button>
+      </div>
+      <div class="m-body">
+        <h3>How pages are counted</h3>
+        <p>Every engine stores data in 4,096-byte pages and keeps its own LRU buffer of recently used pages (32 by default). A page read is counted only when the page is not in that buffer; a page write is counted when a dirty page is written back, a page splits, a MemTable is flushed or a compaction writes a new SSTable. Dirty B+Tree pages are written back every checkpoint interval and at the end of the trace.</p>
+        <dl class="defs defs-1">
+          <div><dt>WAF</dt><dd>Physical bytes written to 4 KiB pages divided by the logical key and value bytes the workload wrote.</dd></div>
+          <div><dt>RAF</dt><dd>4 KiB pages read from disk per foreground operation. <b>point</b> is pages read by GETs per GET; <b>scan</b> is pages read by SCANs per SCAN. Reads done by compactions and by the write path are counted separately and are not in RAF.</dd></div>
+          <div><dt>SAF</dt><dd>Bytes held on disk at the end of the trace divided by the live logical bytes: dead versions, tombstones, half-empty pages and filter and index blocks all add to it.</dd></div>
+        </dl>
+        <h3>Oracle</h3>
+        <p>An ordered map runs the same trace next to the engines. Every GET and SCAN result of every engine is compared with it, and the whole key space is compared once more at the end. <span id="m-oracle"></span></p>
+        <h3>Determinism</h3>
+        <p>The trace comes from a seeded generator and the engines use no clock and no hash-map iteration order, so one configuration always produces the same result. The digest is the SHA-256 of the full result; the same configuration gives the same digest in this tab and in the native build.</p>
+        <p class="m-digest"><span class="ctl-lab">Digest of this run</span><code id="m-digest">—</code></p>
+        <h3>Modelling assumption: write-ahead log</h3>
+        <p>By default WAF counts data pages only, which isolates what the data structure itself costs. With the log on, every PUT and DELETE also appends its record (16 bytes plus key and value) to a sequential log, and the log's 4 KiB pages are added to every engine's WAF.</p>
+        <div class="m-wal">
+          <button id="wal-toggle" class="btn switch" type="button" role="switch" aria-checked="false" aria-describedby="wal-state"><span class="sw-track" aria-hidden="true"><span class="sw-knob"></span></span>Count write-ahead log pages</button>
+          <span class="mono" id="wal-state">Footnote: WAF data-only</span>
+        </div>
+      </div>
+    </dialog>
 
     <dialog id="ctl-dialog" class="drawer" aria-labelledby="drawer-title">
       <div class="drawer-hdr">

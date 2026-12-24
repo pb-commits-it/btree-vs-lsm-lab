@@ -6,7 +6,7 @@
 // input and the response buffer with `dealloc(ptr, len)`; a non-zero return code is a bug.
 
 import wasmBase64 from "virtual:wasm-base64";
-import type { Envelope, LabConfig, LabErrorBody, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
+import type { Envelope, FilterProbeResult, KeyProbeResult, LabConfig, LabErrorBody, LabRunResult, ParetoResult, PresetMeta } from "./types.js";
 
 interface LabExports {
   memory: WebAssembly.Memory;
@@ -18,6 +18,8 @@ interface LabExports {
   lab_run_pareto(ptr: number, len: number): bigint;
   lab_decode_url(ptr: number, len: number): bigint;
   lab_encode_url(ptr: number, len: number): bigint;
+  lab_probe_filter(nKeys: number, nProbes: number, bitsPerKey: number, seed: number): bigint;
+  lab_probe_key(nKeys: number, nProbes: number, bitsPerKey: number, seed: number, ptr: number, len: number): bigint;
 }
 
 const REQUIRED: readonly (keyof LabExports)[] = [
@@ -30,6 +32,8 @@ const REQUIRED: readonly (keyof LabExports)[] = [
   "lab_run_pareto",
   "lab_decode_url",
   "lab_encode_url",
+  "lab_probe_filter",
+  "lab_probe_key",
 ];
 
 /** A structured error reported by the module (validation) or by the bridge (ABI misuse). */
@@ -122,6 +126,16 @@ export class LabWasm {
 
   encodeUrl(cfg: LabConfig): string {
     return this.callText<string>(this.x.lab_encode_url, JSON.stringify(cfg));
+  }
+
+  /** Empirical None / Bloom / Ribbon FPR over `nKeys` inserted and `nProbes` absent keys. */
+  probeFilter(nKeys: number, nProbes: number, bitsPerKey: number, seed: number): FilterProbeResult {
+    return this.take<FilterProbeResult>(this.x.lab_probe_filter(nKeys >>> 0, nProbes >>> 0, bitsPerKey >>> 0, seed >>> 0));
+  }
+
+  /** Ask the same probe filters about one key. */
+  probeKey(nKeys: number, nProbes: number, bitsPerKey: number, seed: number, key: string): KeyProbeResult {
+    return this.callText<KeyProbeResult>((ptr, len) => this.x.lab_probe_key(nKeys >>> 0, nProbes >>> 0, bitsPerKey >>> 0, seed >>> 0, ptr, len), key);
   }
 
   decodeUrl(query: string): LabConfig {

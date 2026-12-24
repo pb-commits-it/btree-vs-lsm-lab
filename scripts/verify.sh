@@ -99,4 +99,7 @@ env -u NODE_ENV npm --prefix "${ROOT}/web" run build
 echo "==> UI: headless Chrome DOM, CSP, layout, keyboard and axe-core gate"
 node "${ROOT}/tools/test_wasm_dom.mjs" "${ROOT}/web/dist"
 
+echo "==> UI: user scenarios (workloads, inspectors, mixer, seed URL, ledger export, method drawer)"
+node "${ROOT}/tools/test_ui_scenarios.mjs" "${ROOT}/web/dist"
+
 echo "verify.sh: ALL CHECKS PASSED"

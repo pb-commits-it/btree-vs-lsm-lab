@@ -1,5 +1,6 @@
 use storage_core::model::FilterKind;
-use storage_core::probe::{probe_filters, MAX_PROBE_KEYS, MAX_PROBE_QUERIES};
+use storage_core::probe::{probe_filters, probe_key, MAX_PROBE_KEYS, MAX_PROBE_QUERIES};
+use storage_core::workload::format_key;
 
 #[test]
 fn filter_lab_probe_reproduces_c3_ribbon_vs_bloom() {
@@ -64,4 +65,78 @@ fn filter_lab_probe_enforces_caps_and_is_deterministic() {
         let r = probe_filters(n, 1000, 1, 3).expect("small");
         assert!(r.filters.iter().all(|f| f.false_negatives == 0), "n={n}");
     }
+}
+
+fn key(id: u32) -> Vec<u8> {
+    format_key(b'k', id, 16)
+}
+
+#[test]
+fn single_key_probe_matches_the_batch_probe() {
+    let (n, q, bpk, seed) = (1000u32, 4000u32, 8u8, 11u64);
+    let batch = probe_filters(n, q, bpk, seed).expect("batch");
+    // Inserted keys: always "maybe", never a false positive.
+    for id in [0u32, 2, 998, 1998] {
+        let r = probe_key(n, q, bpk, seed, &key(id)).expect("present");
+        assert!(r.in_set, "{id}");
+        assert!(
+            r.verdicts.iter().all(|v| v.maybe && !v.false_positive),
+            "{id}"
+        );
+    }
+    // Absent keys: counting single-key "maybe" answers reproduces the batch FP counts.
+    let (mut bloom_fp, mut ribbon_fp) = (0u64, 0u64);
+    let mut first_bloom = Vec::new();
+    for p in 0..q {
+        let r = probe_key(n, 1, bpk, seed, &key(p * 2 + 1)).expect("absent");
+        assert!(!r.in_set);
+        assert!(r.verdicts[0].maybe && r.verdicts[0].false_positive);
+        if r.verdicts[1].false_positive {
+            bloom_fp += 1;
+            if first_bloom.len() < 3 {
+                first_bloom.push(r.key.clone());
+            }
+        }
+        if r.verdicts[2].false_positive {
+            ribbon_fp += 1;
+        }
+    }
+    assert_eq!(bloom_fp, batch.filters[1].false_positives);
+    assert_eq!(ribbon_fp, batch.filters[2].false_positives);
+    let ex = probe_key(n, q, bpk, seed, b"anything").expect("examples");
+    assert_eq!(ex.bloom_fp_examples, first_bloom);
+    assert!(!ex.in_set);
+    assert_eq!(ex.verdicts[1].false_positive, ex.verdicts[1].maybe);
+}
+
+#[test]
+fn single_key_probe_validates_input() {
+    assert_eq!(
+        probe_key(10, 10, 10, 1, b"").expect_err("empty").code,
+        "INVALID_PROBE_KEY"
+    );
+    assert_eq!(
+        probe_key(10, 10, 10, 1, &[b'a'; 65])
+            .expect_err("long")
+            .code,
+        "INVALID_PROBE_KEY"
+    );
+    assert_eq!(
+        probe_key(10, 10, 10, 1, &[0xff, 0xfe])
+            .expect_err("utf8")
+            .code,
+        "INVALID_PROBE_KEY"
+    );
+    assert_eq!(
+        probe_key(0, 10, 10, 1, b"k").expect_err("n").code,
+        "INVALID_PROBE_KEYS"
+    );
+    assert_eq!(
+        probe_key(10, 0, 10, 1, b"k").expect_err("q").code,
+        "INVALID_PROBE_QUERIES"
+    );
+    assert_eq!(
+        probe_key(10, 10, 17, 1, b"k").expect_err("bpk").code,
+        "INVALID_BPK"
+    );
 }
