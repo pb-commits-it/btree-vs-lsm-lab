@@ -5,6 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 const MIME = {
@@ -18,8 +19,14 @@ const MIME = {
   ".wasm": "application/wasm",
 };
 
+/** The browser every browser check uses: `CHROME_BIN` if set, else the first standard install found. */
 export function findChrome() {
-  const candidates = [process.env.CHROME_BIN, "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  const env = process.env.CHROME_BIN;
+  if (env) {
+    if (fs.existsSync(env)) return env;
+    throw new Error(`CHROME_BIN=${env} does not exist`);
+  }
+  const candidates = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
   for (const c of candidates) if (c && fs.existsSync(c)) return c;
   throw new Error("no Chrome/Chromium binary found (set CHROME_BIN)");
 }
@@ -223,4 +230,15 @@ export async function launchChrome({ chromeBin = findChrome(), startupTimeoutMs 
   }
 
   return { page, evaluate, screenshot, close };
+}
+
+// `node tools/cdp_helper.mjs --chrome-path` prints the browser findChrome() picks (exit 1 if none),
+// so scripts/verify.sh checks for exactly the binary the browser tests will launch.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === "--chrome-path") {
+  try {
+    console.log(findChrome());
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
 }

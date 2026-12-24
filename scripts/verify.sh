@@ -85,10 +85,14 @@ node "${ROOT}/tools/generate_plates.mjs" --check
 echo "==> wasm32 headless parity, fuzzing and memory stress"
 node "${ROOT}/tools/test_wasm_headless.mjs"
 
-if [ ! -x /usr/bin/google-chrome ] && [ -z "${CHROME_BIN:-}" ]; then
-  echo "ERROR: headless Chrome is required for the UI gate (install google-chrome or set CHROME_BIN)" >&2
+# Same discovery as the browser tests (tools/cdp_helper.mjs findChrome): CHROME_BIN, then the
+# standard google-chrome / chromium install paths.
+if ! CHROME_PATH="$(node "${ROOT}/tools/cdp_helper.mjs" --chrome-path)"; then
+  echo "ERROR: Chrome or Chromium is required for the UI gate (install it or set CHROME_BIN)" >&2
   exit 1
 fi
+echo "==> UI browser: ${CHROME_PATH}"
+export CHROME_BIN="${CHROME_PATH}"
 
 echo "==> UI: npm ci (web/, pinned devDependencies, no install scripts)"
 env -u NODE_ENV npm --prefix "${ROOT}/web" ci --include=dev --ignore-scripts --no-audit --no-fund
