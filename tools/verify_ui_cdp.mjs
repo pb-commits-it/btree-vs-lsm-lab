@@ -10,8 +10,17 @@
 // Control sizes: every visible control must be >= 44x44 px on the page as loaded, with each of
 // the 4 inspector tabs open, with the Method dialog open and (where the button is shown, below
 // 761 px) with the Controls dialog open; axe and overflow are checked in each of those views
-// too. Chart markers are measured by their pointer target: each invisible hit circle must be
-// >= 44 px across, and a real mouse click at each marker's centre must select that marker.
+// too. Chart markers: each has an invisible 44 px hit circle, but neighbours' circles overlap
+// and a click goes to the nearest marker centre among the circles it falls in, so a marker can
+// only be selected by pointer inside its *own region*: its hit circle minus the parts nearer to
+// a neighbour whose circle also covers them (a Voronoi cell clipped to the circle). The gate
+// computes that region for every marker, clipped to the chart's <svg> box, as the set of whole
+// CSS pixel positions it owns (mouse events report integer clientX/clientY at device scale 1,
+// so these are exactly the distinct click positions), records its area in px and as a share of
+// the hit circle, and the largest circle centred on the marker inside it (diameter
+// min(hit diameter, distance to the nearest other centre)). It then clicks with the real mouse
+// at each marker's centre and at the farthest owned pixel in each of 8 directions, requiring
+// every click to select that marker, and requires every marker to own at least one pixel.
 //
 // Plates (assets/architecture-{light,dark}.svg): opened as documents; the 3 embedded font
 // families must load from data: URLs (no other request), and every <text> must leave >= 8%
@@ -157,14 +166,68 @@ async function runAxe() {
   return evaluate(`axe.run(document, { resultTypes: ["violations"] }).then((r) => r.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, target: v.nodes[0] && v.nodes[0].target.join(" ") })))`);
 }
 
-// Hit circles of the chart markers, and each marker's centre in viewport coordinates.
+// Hit circles of the chart markers, and each marker's centre and hit radius in viewport px.
 const POINT_TARGETS = `(() => {
   const pts = [...document.querySelectorAll("#hero-chart .pt")];
+  const box = document.querySelector("#hero-chart .pt").ownerSVGElement.getBoundingClientRect();
   return pts.map((p) => {
     const hit = p.querySelector(".pt-hit").getBoundingClientRect();
-    return { key: p.getAttribute("data-key"), w: Math.round(hit.width * 10) / 10, h: Math.round(hit.height * 10) / 10, x: hit.left + hit.width / 2, y: hit.top + hit.height / 2 };
+    return { key: p.getAttribute("data-key"), w: Math.round(hit.width * 10) / 10, h: Math.round(hit.height * 10) / 10, x: hit.left + hit.width / 2, y: hit.top + hit.height / 2, r: Math.min(hit.width, hit.height) / 2, box: { l: box.left, t: box.top, r: box.right, b: box.bottom } };
   });
 })()`;
+
+// Marker selection rule of web/src/pareto_svg.ts (pointAt): among the hit circles containing
+// the point, the nearest centre wins (the first in order on an exact tie). Points outside the
+// chart's <svg> box reach no marker.
+function ownerAt(targets, x, y) {
+  const b = targets[0]?.box;
+  if (!b || x < b.l || x >= b.r || y < b.t || y >= b.b) return -1;
+  let best = -1;
+  let bestD = Infinity;
+  targets.forEach((t, j) => {
+    const d = Math.hypot(t.x - x, t.y - y);
+    if (d <= t.r && d < bestD) {
+      best = j;
+      bestD = d;
+    }
+  });
+  return best;
+}
+
+const DIRS = 8;
+
+// Own region of marker `i`: the whole pixel positions it owns (count = area in px^2), the
+// diameter of the largest circle centred on the marker inside the region, and click probes at
+// the farthest owned pixel in each of DIRS directions.
+function ownRegion(targets, i) {
+  const t = targets[i];
+  let cells = 0;
+  for (let gy = Math.floor(t.y - t.r); gy <= Math.ceil(t.y + t.r); gy++) {
+    for (let gx = Math.floor(t.x - t.r); gx <= Math.ceil(t.x + t.r); gx++) {
+      if (ownerAt(targets, gx, gy) === i) cells += 1;
+    }
+  }
+  const nearest = Math.min(Infinity, ...targets.filter((_, j) => j !== i).map((o) => Math.hypot(o.x - t.x, o.y - t.y)));
+  const probes = [];
+  for (let k = 0; k < DIRS; k++) {
+    const a = (2 * Math.PI * k) / DIRS + Math.PI / DIRS;
+    // Walk out along the ray; keep the farthest whole pixel owned by this marker.
+    let best = null;
+    for (let d = 0; d <= t.r + 1; d += 0.25) {
+      const x = Math.round(t.x + d * Math.cos(a));
+      const y = Math.round(t.y + d * Math.sin(a));
+      if (ownerAt(targets, x, y) === i) best = { x, y, d: Math.round(Math.hypot(x - t.x, y - t.y) * 10) / 10 };
+    }
+    if (best) probes.push(best);
+  }
+  return {
+    areaPx2: cells,
+    circleAreaPx2: Math.PI * t.r * t.r,
+    ownDiameterPx: Math.min(2 * t.r, nearest),
+    overlapped: nearest < 2 * t.r,
+    probes,
+  };
+}
 
 async function clickAt(x, y) {
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
@@ -241,20 +304,42 @@ try {
       await chrome.screenshot(path.join(OUT, shot));
       const t = `${tag} ${theme}`;
 
-      // Chart markers: 44 px pointer targets, and a click at each centre selects that marker.
+      // Chart markers: 44 px hit circles; each marker's own region is measured and clicked.
       await evaluate(`document.getElementById("hero-chart").scrollIntoView({ block: "center" })`);
       await sleep(150);
       const targets = await evaluate(POINT_TARGETS);
       const smallTargets = targets.filter((p) => p.w < 44 || p.h < 44);
-      let missed = [];
-      for (const p of targets) {
-        await clickAt(p.x, p.y);
-        const sel = await evaluate(`document.querySelector('#hero-chart .pt[data-key=${JSON.stringify(p.key)}]')?.getAttribute("aria-selected")`);
-        if (sel !== "true") missed.push(p.key);
+      const regions = targets.map((_, i) => ownRegion(targets, i));
+      const selectedKey = () => evaluate(`document.querySelector('#hero-chart .pt[aria-selected="true"]')?.getAttribute("data-key") ?? null`);
+      // Centre first, then each direction in turn across all markers, so consecutive clicks
+      // aim at different markers and a click that selects nothing cannot pass unnoticed.
+      const missed = [];
+      let clicks = 0;
+      for (let k = -1; k < DIRS; k++) {
+        for (let i = 0; i < targets.length; i++) {
+          const p = k < 0 ? { x: targets[i].x, y: targets[i].y } : regions[i].probes[k];
+          if (!p) continue;
+          await clickAt(p.x, p.y);
+          clicks += 1;
+          const sel = await selectedKey();
+          if (sel !== targets[i].key) missed.push({ key: targets[i].key, dir: k < 0 ? "centre" : k, got: sel });
+        }
       }
-      check(targets.length > 0 && smallTargets.length === 0, `${t}: chart marker pointer targets >= 44px (${targets.length} markers; small: ${JSON.stringify(smallTargets).slice(0, 200)})`);
-      check(missed.length === 0, `${t}: a click at each marker's centre selects it (missed: ${JSON.stringify(missed).slice(0, 200)})`);
+      const unowned = targets.filter((_, i) => regions[i].areaPx2 === 0).map((p) => p.key);
+      check(targets.length > 0 && smallTargets.length === 0, `${t}: chart marker hit circles >= 44px (${targets.length} markers; small: ${JSON.stringify(smallTargets).slice(0, 200)})`);
+      check(unowned.length === 0, `${t}: every marker owns some pixels (none: ${JSON.stringify(unowned).slice(0, 200)})`);
+      check(missed.length === 0, `${t}: clicks across each marker's own region select it (missed: ${JSON.stringify(missed).slice(0, 300)})`);
       const minTargetPx = targets.length ? Math.min(...targets.map((p) => Math.min(p.w, p.h))) : 0;
+      const r1 = (v) => Math.round(v * 10) / 10;
+      const markerRegions = {
+        overlapped: regions.filter((g) => g.overlapped).length,
+        minOwnAreaPx2: r1(Math.min(...regions.map((g) => g.areaPx2))),
+        minOwnAreaShare: Math.round(Math.min(...regions.map((g) => g.areaPx2 / g.circleAreaPx2)) * 1000) / 1000,
+        minOwnDiameterPx: r1(Math.min(...regions.map((g) => g.ownDiameterPx))),
+        clicks,
+        clicksSelectingTheirMarker: clicks - missed.length,
+        missed,
+      };
 
       // Each inspector tab, then the dialogs.
       const views = [];
@@ -303,7 +388,7 @@ try {
         compute: m.compute,
         markers: m.markers,
         minPointTargetPx: minTargetPx,
-        markersClicked: targets.length - missed.length,
+        markerRegions,
         views: views.map(({ small, ...v }) => v),
         viewsMinControlPx: views.length ? Math.min(...views.map((v) => v.minControlPx)) : 0,
         screenshot: shot,
@@ -371,14 +456,37 @@ try {
   await server.close();
 }
 
+// The README's statement of the markers' own selectable regions must hold as measured: its
+// area and centred-circle figures are lower bounds over all 12 states.
+if (report.states.length === STATES.length * 2) {
+  const all = report.states.map((r) => r.markerRegions);
+  const minArea = Math.min(...all.map((m) => m.minOwnAreaPx2));
+  const minShare = Math.min(...all.map((m) => m.minOwnAreaShare));
+  const minDiam = Math.min(...all.map((m) => m.minOwnDiameterPx));
+  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8").replace(/\s+/g, " ");
+  const area = readme.match(/a marker can be selected from alone is at least ([\d,]+) px² \(([\d.]+)% of its hit circle\)/);
+  const diam = readme.match(/the largest circle centred on a marker that it owns alone is ([\d.]+) px across/);
+  if (check(area && diam, "README states each marker's own selectable area and centred circle")) {
+    const claimedArea = Number(area[1].replace(/,/g, ""));
+    check(minArea >= claimedArea && minShare * 100 >= Number(area[2]) - 0.05, `README marker area claim ${claimedArea} px² (${area[2]}%) holds (measured ${minArea} px², ${(minShare * 100).toFixed(1)}%)`);
+    check(minDiam >= Number(diam[1]), `README marker centred-circle claim ${diam[1]} px holds (measured ${minDiam} px)`);
+  }
+  check(!/pointer target at least 44 px across/.test(readme), "README does not call the overlapping hit circles 44 px pointer targets");
+}
+
 report.checks = checks;
 report.failures = failures;
 report.ok = failures.length === 0;
 fs.writeFileSync(path.join(OUT, "ui-verify.json"), JSON.stringify(report, null, 2) + "\n");
 
-console.log("  state            axe overflow console nonself minCtl  dom  fonts heroTop heroBottom inFold compute | views minCtl | markers minHit clicked");
+console.log("  state            axe overflow console nonself minCtl  dom  fonts heroTop heroBottom inFold compute | views minCtl | markers minHit overlap minOwnArea share ownDiam clicks");
 for (const r of report.states) {
-  console.log(`  ${`${r.viewport} ${r.theme}`.padEnd(16)} ${String(r.axe).padStart(3)} ${String(r.overflowPx).padStart(6)}px ${String(r.consoleErrors).padStart(7)} ${String(r.nonSelfRequests).padStart(7)} ${String(r.minControlPx).padStart(5)}px ${String(r.dom).padStart(4)} ${String(r.families.length).padStart(4)}/3 ${String(r.heroTop).padStart(7)} ${String(r.heroBottom).padStart(10)} ${String(r.heroInFirstViewport).padStart(6)} ${r.compute} | ${String(r.views.length).padStart(5)} ${String(r.viewsMinControlPx).padStart(5)}px | ${String(r.markers).padStart(7)} ${String(r.minPointTargetPx).padStart(5)}px ${r.markersClicked}/${r.markers}`);
+  console.log(`  ${`${r.viewport} ${r.theme}`.padEnd(16)} ${String(r.axe).padStart(3)} ${String(r.overflowPx).padStart(6)}px ${String(r.consoleErrors).padStart(7)} ${String(r.nonSelfRequests).padStart(7)} ${String(r.minControlPx).padStart(5)}px ${String(r.dom).padStart(4)} ${String(r.families.length).padStart(4)}/3 ${String(r.heroTop).padStart(7)} ${String(r.heroBottom).padStart(10)} ${String(r.heroInFirstViewport).padStart(6)} ${r.compute} | ${String(r.views.length).padStart(5)} ${String(r.viewsMinControlPx).padStart(5)}px | ${String(r.markers).padStart(7)} ${String(r.minPointTargetPx).padStart(5)}px ${String(r.markerRegions.overlapped).padStart(7)} ${String(r.markerRegions.minOwnAreaPx2).padStart(8)}px2 ${r.markerRegions.minOwnAreaShare.toFixed(3)} ${String(r.markerRegions.minOwnDiameterPx).padStart(5)}px ${r.markerRegions.clicksSelectingTheirMarker}/${r.markerRegions.clicks}`);
+}
+{
+  const all = report.states.map((r) => r.markerRegions);
+  const min = (k) => Math.min(...all.map((m) => m[k]));
+  console.log(`  marker own regions over all states: min area ${min("minOwnAreaPx2")} px2 (${(min("minOwnAreaShare") * 100).toFixed(1)}% of a hit circle), min own centred circle ${min("minOwnDiameterPx")} px, ${all.reduce((a, m) => a + m.clicksSelectingTheirMarker, 0)}/${all.reduce((a, m) => a + m.clicks, 0)} clicks selected their marker`);
 }
 const maxDom = Math.max(...report.states.flatMap((r) => [r.dom, ...r.views.map((v) => v.dom ?? 0)]));
 console.log(`  views per state: ${[...new Set(report.states.map((r) => r.views.map((v) => v.view).join(", ")))].join(" | ")}; max DOM ${maxDom}`);
